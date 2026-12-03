@@ -1,0 +1,178 @@
+# GLM-5-Next Xeon CPU and Intel XPU Kernel Optimization
+
+Bring up and optimize GLM-5-Next (GLM-5.3-Flash) on SGLang's Intel Xeon (AMX
+CPU) and Intel XPU backends, closing functional gaps and key kernel/fusion
+bottlenecks across KDA linear attention, mHC hyper-connections, NoPE MLA + DSA
+(with KPool), and clamped-SwiGLU MoE.
+
+## Background
+
+GLM-5-Next (`Glm5NextForConditionalGeneration` / `Glm5NextTextConfig`) combines
+several architectural features that diverge from standard Llama/Qwen/DeepSeek-V3
+paths and expose missing kernels or fallback paths on Xeon CPU and Intel XPU:
+
+- **3:1 Hybrid Attention (KDA + NoPE MLA/DSA)**:
+  - 3/4 of layers use **Kimi Delta Attention (KDA)** linear attention
+    (`head_dim=128`, `num_heads=64`, `short_conv_kernel_size=4`,
+    `gate_lower_bound`, and `o_norm = FusedRMSNormGated(activation="sigmoid")`).
+  - 1/4 of layers use **NoPE MLA + DeepSeek Sparse Attention (DSA)** with
+    **KPool** (`q_lora_rank=1536`, `kv_lora_rank=512`, `qk_nope_head_dim=256`,
+    `v_head_dim=256`, `qk_rope_head_dim=0`, `skip_rope=True`). Unlike
+    DeepSeek-V3 (`128 + 64`), there is no RoPE component in MLA and `d_v = 256`.
+- **Manifold-Constrained Hyper-Connections (mHC)**:
+  - Every decoder layer applies `hc_pre` (RMSNorm + FP32 projection + 20-step
+    Sinkhorn-Knopp + 4-stream weighted combine + optional fused output RMSNorm)
+    and `hc_post` around both attention and FFN (`hc_mult=4`, 45 layers = 90
+    `hc_pre` + 90 `hc_post` calls per forward pass).
+- **MoE with `E=288` and Clamped SwiGLU (`swiglu_limit=10.0`)**:
+  - 42 sparse MoE layers with `n_routed_experts=288` (neither `<= 256` nor a
+    power of two), `num_experts_per_tok=8`, `n_group=1`, `topk_group=1`,
+    `scoring_func="sigmoid"`, FP32 router `correction_bias`
+    (`routes_with_fp32_correction_bias`), and 1 shared expert.
+  - Clamped SwiGLU (`swiglu_limit=10.0`) is used across dense MLPs, MoE shared
+    experts, MoE routed experts, and the vision encoder MLPs.
+
+Currently, CUDA (and partially ROCm/AITER) has dedicated kernels and fusions for
+most of these paths, while Xeon CPU and Intel XPU either hit hard runtime
+errors/assertions, fall back to unfused PyTorch eager ops, or lack native
+kernels.
+
+## Starting Points
+
+| Area | SGLang Path |
+|------|-------------|
+| Model definition | [`python/sglang/srt/models/glm5_next.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/glm5_next.py) |
+| Model config | [`python/sglang/srt/configs/glm5_next.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/configs/glm5_next.py) |
+| KDA backend & dispatcher | [`python/sglang/srt/layers/attention/linear/kda_backend.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/linear/kda_backend.py) |
+| KDA Triton/CPU kernel wrapper | [`python/sglang/srt/layers/attention/linear/kernels/kda_triton.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/linear/kernels/kda_triton.py) |
+| XPU FLA kernels | [`python/sglang/srt/hardware_backend/xpu/kernels/fla/`](https://github.com/sgl-project/sglang/tree/main/python/sglang/srt/hardware_backend/xpu/kernels/fla) |
+| Gated RMSNorm (`o_norm`) | [`python/sglang/kernels/ops/attention/fla/fused_norm_gate.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/attention/fla/fused_norm_gate.py) |
+| mHC pre/post kernels | [`python/sglang/kernels/ops/layernorm/mhc.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/layernorm/mhc.py) |
+| Cross-layer mHC post+pre fusion | [`python/sglang/srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/models/deepseek_common/amd/deepseek_v4_fused_mhc.py) |
+| DSA backend | [`python/sglang/srt/layers/attention/dsa_backend.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/dsa_backend.py) |
+| DSA indexer & KPool indexer | [`python/sglang/srt/layers/attention/dsa/dsa_indexer.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/dsa/dsa_indexer.py), [`dsa_indexer_kpool.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/attention/dsa/dsa_indexer_kpool.py) |
+| Clamped SwiGLU | [`python/sglang/kernels/ops/activation/silu_and_mul_clamp.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/kernels/ops/activation/silu_and_mul_clamp.py) |
+| MoE router (`biased_grouped_topk`) | [`python/sglang/srt/layers/moe/topk.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/moe/topk.py) |
+| FP8 / BF16 MoE dispatch | [`python/sglang/srt/layers/quantization/fp8.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/quantization/fp8.py), [`unquant.py`](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/layers/quantization/unquant.py) |
+
+## Project Goal
+
+1. **Functional bring-up (P0)**: Eliminate all runtime crashes, unsupported
+   assertions, and severe pure-PyTorch fallbacks on both Xeon CPU and Intel XPU
+   so GLM-5-Next runs accurately end-to-end (prefill, decode, and MTP verify).
+2. **Core kernel performance (P1)**: Replace gather-copy/unfused paths with
+   native AMX/AVX-512 (Xeon) and SYCL/tuned-Triton (XPU) kernels for KDA, mHC,
+   DSA/KPool, and MoE.
+3. **Decode latency fusions (P2)**: Land high-impact cross-op and cross-layer
+   fusions (`kda_fused_decode`, cross-layer `hc_ffn_post_pre`, shared-expert
+   fusion) to reduce memory traffic and launch overhead.
+
+## Kernel & Fusion Gap Matrix
+
+| Component / Kernel | CUDA | Intel XPU (Current) | Xeon CPU (Current) |
+| :--- | :--- | :--- | :--- |
+| **KDA `o_norm` (`FusedRMSNormGated`, `sigmoid`)** | Triton | Shared Triton kernel (no dedicated SYCL kernel) | **Broken**: `fused_rmsnorm_gated_cpu` asserts `activation == "silu"` |
+| **KDA prefill `causal_conv1d_fn`** | Triton/CUDA | `causal_conv1d_fn_xpu` exists in GDN, not wired to KDA | `causal_conv1d_fn_cpu` exists in GDN, not wired to KDA (`update` is wired) |
+| **KDA prefill `chunk_kda`** | Triton / FlashInfer | Generic Triton `chunk_kda` (not wired to XPU-tuned FLA) | **Missing**: needs `chunk_kda_cpu` (extend from `chunk_gated_delta_rule_cpu`) |
+| **KDA decode / verify (`is_kda` + `lower_bound`)** | Triton / CuTe DSL / FlashInfer | XPU-tuned file has `is_kda` & `lower_bound`, but `kda_triton.py` does not dispatch to it | **Missing**: `fused_sigmoid_gating_delta_rule_update_cpu` lacks `is_kda` and `lower_bound` |
+| **KDA decode 3-in-1 (`kda_fused_decode`: conv + recurrence + `o_norm`)** | SM90 / SM100 | Missing | Missing |
+| **mHC single-layer `hc_pre` (incl. Sinkhorn-20 + fused `out_norm`) & `hc_post`** | TileLang | **Missing** (falls back to eager PyTorch `_mhc_pre_torch` / `_mhc_post_torch`) | **Missing** (falls back to eager PyTorch `_mhc_pre_torch` / `_mhc_post_torch`) |
+| **mHC cross-layer `hc_ffn_post_pre` fusion** | TileLang | Missing | Missing |
+| **Clamped SwiGLU (`silu_and_mul_clamp`, `limit=10.0`)** | CUDA JIT | `sgl_kernel.silu_and_mul_clamp` exists | **Broken**: no CPU branch; attempts CUDA JIT |
+| **FP8 MoE with `swiglu_limit=10.0`** | Cutlass / Triton / DeepGEMM | `fused_experts` passes `swiglu_limit` (needs verification) | **Bug/Missing**: `fp8.py` passes `limit=None` to `fused_experts_cpu` |
+| **MoE Router (`E=288`, `topk=8`, sigmoid, fp32 bias)** | JIT / FlashInfer | **Fallback to PyTorch**: `topk_sigmoid` caps `E<=256`; `moe_fused_gate` requires `is_power_of_two(E)` | `biased_grouped_topk_cpu` exists (needs validation for `E=288`, fp32 bias, fused shared expert) |
+| **Shared expert fused into routed MoE (`288 -> 289`)** | SM80+ | Blocked by `shared_experts_fusion_disable_reason` (non-CUDA only allows HIP gfx950) | Blocked by `shared_experts_fusion_disable_reason` |
+| **NoPE MLA (`qk_rope_head_dim=0, d_nope=256, d_v=256`)** | FlashMLA / FA3 / TRT-LLM | Needs validation/adaptation in `flash_mla_prefill` / `flash_mla_decode` / `flash_mla_sparse_fwd` | Needs validation/adaptation in `intel_amx_backend` |
+| **DSA Indexer (base: `mqa_logits`, `paged_mqa_logits`, `store_index_k_cache`, `head_gate`, `fast_topk`)** | DeepGEMM / CUDA JIT / Triton | Has `sgl_fp8_mqa_logits` & `sgl_fp8_paged_mqa_logits`; lacks `fused_store_index_k_cache` and needs `fast_topk_transform_fused` check | **Missing**: entire `DSAIndexer` has no CPU backend |
+| **DSA KPool (compress write, tail scatter, metadata fusion, fused top-k)** | Triton / CUDA | `DSAIndexerKPool` does not wire XPU MQA logits; KPool Triton/SYCL ops & decode gather (`TOPK % 16 == 0` assert) need fixes | **Missing**: no CPU KPool indexer or compress-write kernels |
+| **DSA Sparse Attention** | `flash_mla_sparse` / FA3 / TRT-LLM | Dense `flash_mla_prefill` + gather-copy `flash_mla_decode` (sparse `flash_mla_sparse_fwd` only wired for HiSparse) | **Missing**: no `flash_mla_sparse_cpu` |
+| **FP8 KV dequant (`dequantize_k_cache_paged_dsa`)** | Triton | Missing | Missing |
+
+## Work Items
+
+### P0: Functional Bring-Up & Eliminating Eager PyTorch Fallbacks
+
+#### 1. KDA Linear Attention Plumbing & Base Kernels
+- **Xeon CPU**:
+  - Extend `fused_rmsnorm_gated_cpu` in `sgl-kernel` and remove the `assert self.activation == "silu"` restriction in `fused_norm_gate.py` to support `activation="sigmoid"`.
+  - Wire existing `causal_conv1d_fn_cpu` into `kda_backend.py` for prefill (matching `gdn_backend.py`).
+  - Implement `chunk_kda_cpu` (extending `chunk_gated_delta_rule_cpu`) with per-dim decay gate `g`, `A_log`/`dt_bias`, and `lower_bound`.
+  - Extend `fused_sigmoid_gating_delta_rule_update_cpu` to support `is_kda=True` and `lower_bound` for decode and MTP target verify.
+- **Intel XPU**:
+  - Wire existing `causal_conv1d_fn_xpu` and `causal_conv1d_update_xpu_dispatch` into `kda_backend.py`.
+  - Wire `hardware_backend/xpu/kernels/fla/fused_sigmoid_gating_recurrent.py` into `kda_triton.py` so XPU decode/verify uses the XPU-tuned KDA kernel instead of generic Triton.
+  - Validate Triton `chunk_kda` on XPU with `lower_bound` (and plan XPU-tuned FLA/SYCL prefill path).
+
+#### 2. Clamped SwiGLU (`swiglu_limit=10.0`) & MoE Router (`E=288`)
+- **Xeon CPU**:
+  - Implement `silu_and_mul_clamp_cpu` and dispatch to it in `silu_and_mul_clamp.py` (used by dense MLPs, shared experts, and vision MLPs).
+  - Fix `fp8.py` to pass `moe_runner_config.swiglu_limit` (instead of `None`) to `fused_experts_cpu`, and ensure the FP8 path inside `fused_experts_cpu` applies the clamp.
+  - Verify `biased_grouped_topk_cpu` with `E=288`, `n_group=1`, `topk_group=1`, `topk=8`, and FP32 `correction_bias`.
+- **Intel XPU**:
+  - Extend XPU `topk_sigmoid` kernel and its dispatch gate in `topk.py` to support `num_experts=288` (currently capped at `<= 256`, causing fallback to PyTorch `biased_grouped_topk_impl`).
+  - Verify `sgl_kernel.silu_and_mul_clamp` and XPU `fused_experts(..., swiglu_limit=10.0)` accuracy across BF16, FP8, and MXFP4 MoE paths.
+
+#### 3. Single-Layer mHC Kernels (`hc_pre` & `hc_post`)
+- **Xeon CPU**:
+  - Implement `mhc_pre_cpu` (AVX-512/AMX): fuse RMSNorm, `[S, 4H] x [4H, 24]` FP32 projection, 20-iteration Sinkhorn-Knopp, 4-stream weighted sum, and optional fused output RMSNorm (`out_norm_weight`, `out_norm_eps`).
+  - Implement `mhc_post_cpu`: fuse `post_mix * x + sum(comb_mix * residual)` in a single pass over `[S, 4, H]`.
+  - Wire both into `_mhc_pre_dispatch` / `_mhc_post_dispatch` in `mhc.py`.
+- **Intel XPU**:
+  - Implement SYCL (or tuned Triton) `mhc_pre_xpu` (with fused `out_norm`) and `mhc_post_xpu`, and wire them into `mhc.py`.
+
+#### 4. NoPE MLA + DSA + KPool End-to-End Path
+- **Xeon CPU**:
+  - Add CPU backend support for `DSAAttnBackend`, `DSAIndexer`, and `DSAIndexerKPool`:
+    - Indexer Q/K prep (`k_norm`, head gate, FP8 or BF16 quantization, paged index K cache write).
+    - `mqa_logits_cpu` / `paged_mqa_logits_cpu` (evaluate BF16 vs FP8 AMX for indexer logits).
+    - `fast_topk_v2_cpu` / `fast_topk_transform_fused_cpu`.
+    - KPool compress write, tail updates, and top-k expansion (`index_kpool > 1`).
+    - Verify/adapt `intel_amx_backend` MLA kernels for `qk_rope_head_dim=0`, `qk_nope_head_dim=256`, `v_head_dim=256`.
+- **Intel XPU**:
+  - Wire `sgl_fp8_mqa_logits` and `sgl_fp8_paged_mqa_logits` into `DSAIndexerKPool` (`dsa_indexer_kpool.py` currently hardcodes `deep_gemm` / `aiter` / `tilelang`).
+  - Validate/adapt `flash_mla_prefill`, `flash_mla_decode`, and `flash_mla_sparse_fwd` for NoPE MLA (`qk_rope_head_dim=0`, `d_v=256`).
+  - Remove the `TOPK % 16 == 0` blocker in `_forward_intel_xpu_sparse_decode` (KPool appends `index_kpool - 1` tail tokens, making width non-divisible by 16).
+
+---
+
+### P1: Core Performance Kernels
+
+1. **Native Sparse MLA Attention (Prefill + Decode)**:
+   - **Xeon CPU**: Implement AMX `flash_mla_sparse_cpu` indexing directly into paged KV cache via `topk_indices` (`page_table_1`), supporting `qk_rope_head_dim=0` and `d_v=256`.
+   - **Intel XPU**: Replace `_forward_intel_xpu_sparse_decode`'s PyTorch gather-copy + `flash_mla_decode` and `_forward_intel_xpu_dense_prefill` with native `flash_mla_sparse_fwd` for both prefill and decode (with KPool tail support).
+2. **DSA Indexer & KPool Kernel Fusion**:
+   - **Intel XPU**: Implement SYCL `fused_store_index_k_cache`, verify/implement `fast_topk_v2` / `fast_topk_transform(_ragged)_fused`, and optimize KPool Triton/SYCL kernels (`kpool_softmax_rotate_write_cache`, `kpool_assemble_softmax_rotate_write_cache`, `kpool_write_tail_and_maybe_compress`, KPool metadata fusion).
+   - **Xeon CPU**: Fuse `k_norm + quant + store` and `topk + page_table transform` in C++/AVX-512; implement native CPU KPool compress write and fused top-k mapping.
+3. **FP8 KV Cache Dequantization (if FP8 KV is enabled)**:
+   - Implement `dequantize_k_cache_paged_dsa` (or fuse online dequantization directly inside sparse MLA kernels) on both XPU and Xeon CPU.
+4. **Shared Expert Fusion into Routed MoE (`E=288 -> 289, topk=8 -> 9`)**:
+   - Enable `num_fused_shared_experts=1` in `biased_grouped_topk_cpu` (Xeon) and `topk_sigmoid` (XPU), verify `swiglu_limit=10.0` compatibility, and relax `Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason` for Xeon/XPU.
+
+---
+
+### P2: Decode Latency & Cross-Layer Fusions
+
+1. **KDA Fused Decode (`kda_fused_decode`: conv1d + KDA recurrence + `o_norm(sigmoid)`)**:
+   - **Xeon CPU**: Implement `kda_fused_decode_cpu` to keep intermediate Q/K/V and state updates in cache instead of round-tripping through L3/DDR.
+   - **Intel XPU**: Implement SYCL `kda_fused_decode` (or fused Triton packed decode) for low-latency small-batch decode.
+2. **Cross-Layer mHC Fusion (`hc_ffn_post_pre`)**:
+   - Fuse the previous layer's `hc_post` with the next layer's `hc_pre` pre-norm GEMM to eliminate one full `[S, 4, H]` residual read/write per layer during small-batch decode, and enable it in `deepseek_v4_fused_mhc.py` for Xeon and XPU.
+3. **Small-Batch KDA Projection Check**:
+   - Profile `ColumnParallelBatchedLinear` (`fused_fg_b_proj`, `torch.bmm` with `batch=2`) on Xeon AMX and XPU oneDNN for small decode batch sizes; replace with two GEMMs or a specialized small-M batched GEMM if `bmm` underperforms.
+
+## Verification & Profiling Plan
+
+- **Unit & Numerical Parity**:
+  - Compare each new Xeon/XPU kernel against the PyTorch reference (and CUDA kernel outputs where available) across decode (`T=1..32`), prefill (`T=128..8192`), and MTP target-verify shapes.
+  - Specifically verify `swiglu_limit=10.0`, `activation="sigmoid"` in `o_norm`, FP32 router `correction_bias` tie-breaking at `E=288`, Sinkhorn-20 convergence in `hc_pre`, and KPool tail token indices.
+- **End-to-End Accuracy**:
+  - Run `sgl-eval` (e.g. GSM8K) on GLM-5-Next for both Xeon CPU and Intel XPU after P0 bring-up and after each P1/P2 fusion lands.
+- **Performance Profiling**:
+  - Profile layer-by-layer breakdown (KDA vs DSA/KPool vs mHC vs MoE) on both prefill and decode using `perf`/`vtune` (Xeon) and `unitrace`/PyTorch profiler (XPU) to validate that each fusion removes a measured bottleneck.
+
+## Deliverables
+
+- P0 functional bring-up PRs on SGLang / `sgl-kernel` / `sgl-kernel-xpu` so GLM-5-Next runs end-to-end on Xeon CPU and Intel XPU without eager PyTorch fallbacks.
+- P1 native kernels for KDA, mHC, DSA/KPool, sparse MLA, and fused shared-expert MoE.
+- P2 fused decode kernels (`kda_fused_decode`, cross-layer `hc_ffn_post_pre`) with before/after latency and memory bandwidth measurements.
+- Follow-up technical write-ups under `posts/` documenting the key CPU/XPU kernel optimization algorithms once validated.
