@@ -234,6 +234,65 @@ h1 {
   margin: 0;
 }
 
+/* GitHub Dark Rouge syntax highlighting for Markdown code blocks */
+.prose .highlight {
+  background: #0d1117;
+  border-color: #30363d;
+}
+.prose .highlight .c,
+.prose .highlight .ch,
+.prose .highlight .cd,
+.prose .highlight .cm,
+.prose .highlight .c1,
+.prose .highlight .cs { color: #8b949e; font-style: italic; }
+.prose .highlight .cp,
+.prose .highlight .cpf { color: #ff7b72; font-weight: 500; }
+.prose .highlight .k,
+.prose .highlight .kc,
+.prose .highlight .kd,
+.prose .highlight .kn,
+.prose .highlight .kp,
+.prose .highlight .kr,
+.prose .highlight .kv { color: #ff7b72; }
+.prose .highlight .kt,
+.prose .highlight .nc,
+.prose .highlight .nn { color: #ffa657; }
+.prose .highlight .nf,
+.prose .highlight .fm { color: #d2a8ff; }
+.prose .highlight .nb,
+.prose .highlight .bp { color: #79c0ff; }
+.prose .highlight .no,
+.prose .highlight .nv,
+.prose .highlight .vi,
+.prose .highlight .vc,
+.prose .highlight .vg { color: #79c0ff; }
+.prose .highlight .m,
+.prose .highlight .mb,
+.prose .highlight .mf,
+.prose .highlight .mh,
+.prose .highlight .mi,
+.prose .highlight .mo,
+.prose .highlight .il { color: #79c0ff; }
+.prose .highlight .s,
+.prose .highlight .sa,
+.prose .highlight .sb,
+.prose .highlight .sc,
+.prose .highlight .dl,
+.prose .highlight .sd,
+.prose .highlight .s2,
+.prose .highlight .se,
+.prose .highlight .sh,
+.prose .highlight .si,
+.prose .highlight .sx,
+.prose .highlight .sr,
+.prose .highlight .s1,
+.prose .highlight .ss { color: #a5d6ff; }
+.prose .highlight .o,
+.prose .highlight .ow { color: #ff7b72; }
+.prose .highlight .p { color: #c9d1d9; }
+.prose .highlight .gd { color: #ffdcd7; background: rgba(248, 81, 73, 0.15); }
+.prose .highlight .gi { color: #aff5b4; background: rgba(63, 185, 80, 0.15); }
+
 .prose table {
   width: 100%;
   border-collapse: collapse;
