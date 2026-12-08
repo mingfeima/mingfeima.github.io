@@ -1,0 +1,1116 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Learning to Subtract in the Era of Vibe Coding · SGL XPU Kernel Refactor</title>
+  <link rel="preconnect" href="https://fonts.googleapis.com">
+  <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
+  <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
+  <style>
+    :root {
+      --bg: #0b0f14;
+      --surface: #121821;
+      --surface-2: #17202c;
+      --text: #e8eef7;
+      --muted: #9aa8bc;
+      --accent: #5b9cff;
+      --accent-soft: rgba(91, 156, 255, 0.14);
+      --green: #34d399;
+      --green-soft: rgba(52, 211, 153, 0.12);
+      --red: #fb7185;
+      --red-soft: rgba(251, 113, 133, 0.12);
+      --amber: #fbbf24;
+      --amber-soft: rgba(251, 191, 36, 0.12);
+      --border: rgba(255, 255, 255, 0.09);
+      --radius: 14px;
+      --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
+      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    }
+
+    * { box-sizing: border-box; }
+    html, body {
+      margin: 0;
+      padding: 0;
+      height: 100%;
+      background:
+        radial-gradient(circle at 18% 0%, rgba(91, 156, 255, 0.16), transparent 36%),
+        radial-gradient(circle at 85% 100%, rgba(52, 211, 153, 0.10), transparent 36%),
+        var(--bg);
+      color: var(--text);
+      font-family: var(--sans);
+      overflow: hidden;
+    }
+
+    /* Top chrome */
+    .topbar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      right: 0;
+      height: 52px;
+      padding: 0 1.5rem;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      background: rgba(11, 15, 20, 0.82);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      z-index: 40;
+    }
+    .topbar-left, .topbar-right {
+      display: flex;
+      align-items: center;
+      gap: 0.75rem;
+    }
+    .nav-link {
+      color: var(--muted);
+      text-decoration: none;
+      font-size: 0.85rem;
+      padding: 0.32rem 0.65rem;
+      border-radius: 8px;
+      border: 1px solid transparent;
+      transition: all 0.15s ease;
+    }
+    .nav-link:hover {
+      color: var(--text);
+      border-color: var(--border);
+      background: rgba(255, 255, 255, 0.04);
+    }
+    .btn {
+      background: var(--surface);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 0.34rem 0.7rem;
+      font-size: 0.82rem;
+      font-family: var(--sans);
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .btn:hover:not(:disabled) {
+      border-color: rgba(91, 156, 255, 0.45);
+      background: var(--accent-soft);
+    }
+    .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+    .counter {
+      font-family: var(--mono);
+      font-size: 0.82rem;
+      color: var(--muted);
+      min-width: 54px;
+      text-align: center;
+    }
+
+    /* Progress bar */
+    .progress-track {
+      position: fixed;
+      bottom: 0;
+      left: 0;
+      right: 0;
+      height: 3px;
+      background: rgba(255, 255, 255, 0.06);
+      z-index: 50;
+    }
+    .progress-fill {
+      height: 100%;
+      width: 0%;
+      background: linear-gradient(90deg, var(--accent), var(--green));
+      transition: width 0.25s ease;
+    }
+
+    /* Slide stage */
+    .deck {
+      position: relative;
+      width: 100%;
+      height: 100vh;
+      padding-top: 52px;
+      padding-bottom: 10px;
+    }
+    .slide {
+      position: absolute;
+      inset: 52px 0 10px 0;
+      padding: 2rem clamp(1.5rem, 5vw, 4.5rem);
+      display: flex;
+      flex-direction: column;
+      justify-content: center;
+      opacity: 0;
+      pointer-events: none;
+      transform: translateY(14px) scale(0.99);
+      transition: opacity 0.28s ease, transform 0.28s ease;
+      overflow-y: auto;
+    }
+    .slide.active {
+      opacity: 1;
+      pointer-events: auto;
+      transform: translateY(0) scale(1);
+    }
+    .slide-inner {
+      width: min(1160px, 100%);
+      margin: 0 auto;
+    }
+
+    /* Typography */
+    .eyebrow {
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      font-weight: 600;
+      letter-spacing: 0.09em;
+      text-transform: uppercase;
+      color: var(--accent);
+      margin-bottom: 0.55rem;
+    }
+    h1.cover-title {
+      font-size: clamp(2.2rem, 4.8vw, 3.8rem);
+      line-height: 1.08;
+      letter-spacing: -0.03em;
+      margin: 0 0 0.7rem;
+      background: linear-gradient(135deg, #ffffff 0%, #c6dcff 60%, #73e6be 100%);
+      -webkit-background-clip: text;
+      -webkit-text-fill-color: transparent;
+    }
+    h2.slide-title {
+      font-size: clamp(1.45rem, 2.6vw, 2.1rem);
+      line-height: 1.18;
+      letter-spacing: -0.025em;
+      margin: 0 0 0.45rem;
+    }
+    .subtitle {
+      font-size: clamp(1.02rem, 1.7vw, 1.3rem);
+      color: var(--muted);
+      margin: 0 0 1.4rem;
+      line-height: 1.55;
+    }
+    .lead {
+      font-size: 0.96rem;
+      color: var(--muted);
+      margin: 0 0 1.1rem;
+      line-height: 1.6;
+    }
+
+    /* Layouts */
+    .grid-2 {
+      display: grid;
+      grid-template-columns: repeat(2, minmax(0, 1fr));
+      gap: 1rem;
+    }
+    .grid-3 {
+      display: grid;
+      grid-template-columns: repeat(3, minmax(0, 1fr));
+      gap: 1rem;
+    }
+    .grid-4 {
+      display: grid;
+      grid-template-columns: repeat(4, minmax(0, 1fr));
+      gap: 0.9rem;
+    }
+    @media (max-width: 900px) {
+      .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
+      .slide { justify-content: flex-start; padding-top: 1.25rem; }
+    }
+
+    .card {
+      background: rgba(18, 24, 33, 0.85);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 1.05rem 1.2rem;
+    }
+    .card.accent { border-color: rgba(91, 156, 255, 0.35); background: rgba(20, 31, 48, 0.72); }
+    .card.green { border-color: rgba(52, 211, 153, 0.32); background: rgba(16, 36, 31, 0.55); }
+    .card.red { border-color: rgba(251, 113, 133, 0.32); background: rgba(38, 18, 25, 0.55); }
+    .card.amber { border-color: rgba(251, 191, 36, 0.32); background: rgba(38, 30, 16, 0.55); }
+
+    .card-title {
+      font-size: 0.94rem;
+      font-weight: 700;
+      margin: 0 0 0.45rem;
+      color: var(--text);
+      display: flex;
+      align-items: center;
+      gap: 0.5rem;
+    }
+    .card p, .card li {
+      font-size: 0.86rem;
+      color: var(--muted);
+      line-height: 1.55;
+      margin: 0.25rem 0;
+    }
+    .card ul { margin: 0.35rem 0 0; padding-left: 1.15rem; }
+
+    .kpi-value {
+      font-family: var(--mono);
+      font-size: clamp(1.6rem, 3vw, 2.35rem);
+      font-weight: 700;
+      color: var(--text);
+      line-height: 1.1;
+    }
+    .kpi-value.green { color: var(--green); }
+    .kpi-value.accent { color: var(--accent); }
+    .kpi-label {
+      font-size: 0.8rem;
+      color: var(--muted);
+      margin-top: 0.35rem;
+    }
+
+    .tag {
+      display: inline-block;
+      font-family: var(--mono);
+      font-size: 0.72rem;
+      font-weight: 600;
+      padding: 0.14rem 0.5rem;
+      border-radius: 999px;
+      border: 1px solid var(--border);
+      background: rgba(255, 255, 255, 0.05);
+      color: var(--text);
+    }
+    .tag.green { background: var(--green-soft); color: var(--green); border-color: rgba(52, 211, 153, 0.35); }
+    .tag.red { background: var(--red-soft); color: var(--red); border-color: rgba(251, 113, 133, 0.35); }
+    .tag.accent { background: var(--accent-soft); color: var(--accent); border-color: rgba(91, 156, 255, 0.35); }
+    .tag.amber { background: var(--amber-soft); color: var(--amber); border-color: rgba(251, 191, 36, 0.35); }
+
+    code {
+      font-family: var(--mono);
+      font-size: 0.85em;
+      color: #c5daf8;
+      background: rgba(255, 255, 255, 0.06);
+      padding: 0.1em 0.32em;
+      border-radius: 5px;
+    }
+
+    pre {
+      margin: 0.45rem 0 0;
+      padding: 0.78rem 0.92rem;
+      border-radius: 10px;
+      background: #080c12;
+      border: 1px solid var(--border);
+      overflow-x: auto;
+      font-family: var(--mono);
+      font-size: 0.76rem;
+      line-height: 1.48;
+      color: #d7e6fb;
+    }
+    .diff-bad { border-color: rgba(251, 113, 133, 0.35); }
+    .diff-good { border-color: rgba(52, 211, 153, 0.35); }
+
+    /* Tables */
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.82rem;
+      background: rgba(18, 24, 33, 0.85);
+      border-radius: 12px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    th, td {
+      padding: 0.5rem 0.68rem;
+      border-bottom: 1px solid var(--border);
+      text-align: left;
+    }
+    th {
+      background: rgba(255, 255, 255, 0.04);
+      color: var(--text);
+      font-weight: 600;
+    }
+    td { color: var(--muted); }
+    td.num, th.num { text-align: right; font-family: var(--mono); }
+    td.hi { color: var(--green); font-weight: 600; font-family: var(--mono); }
+    tr:last-child td { border-bottom: none; }
+
+    /* Waterfall bars */
+    .bar-row {
+      display: grid;
+      grid-template-columns: 235px 1fr 150px;
+      align-items: center;
+      gap: 0.85rem;
+      margin: 0.5rem 0;
+      font-size: 0.84rem;
+    }
+    .bar-label { color: var(--text); font-weight: 500; }
+    .bar-label small { color: var(--muted); font-family: var(--mono); font-size: 0.74rem; display: block; }
+    .bar-track {
+      height: 24px;
+      background: rgba(255, 255, 255, 0.05);
+      border-radius: 7px;
+      overflow: hidden;
+      border: 1px solid var(--border);
+    }
+    .bar-fill {
+      height: 100%;
+      border-radius: 6px;
+      display: flex;
+      align-items: center;
+      padding-left: 8px;
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      font-weight: 600;
+      color: #081018;
+    }
+    .bar-stat {
+      text-align: right;
+      font-family: var(--mono);
+      font-size: 0.8rem;
+      color: var(--muted);
+    }
+    @media (max-width: 760px) {
+      .bar-row { grid-template-columns: 1fr; gap: 0.25rem; }
+      .bar-stat { text-align: left; }
+    }
+
+    /* Overview modal */
+    .overview {
+      position: fixed;
+      inset: 52px 0 0 0;
+      background: rgba(9, 13, 18, 0.94);
+      backdrop-filter: blur(12px);
+      z-index: 45;
+      padding: 2rem;
+      overflow-y: auto;
+      display: none;
+    }
+    .overview.open { display: block; }
+    .overview-grid {
+      width: min(1160px, 100%);
+      margin: 0 auto;
+      display: grid;
+      grid-template-columns: repeat(auto-fill, minmax(240px, 1fr));
+      gap: 0.9rem;
+    }
+    .overview-item {
+      background: var(--surface);
+      border: 1px solid var(--border);
+      border-radius: 12px;
+      padding: 0.9rem 1rem;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+    .overview-item:hover, .overview-item.current {
+      border-color: var(--accent);
+      background: var(--accent-soft);
+    }
+    .overview-num {
+      font-family: var(--mono);
+      font-size: 0.74rem;
+      color: var(--accent);
+    }
+    .overview-title {
+      font-size: 0.9rem;
+      font-weight: 600;
+      margin-top: 0.25rem;
+      color: var(--text);
+    }
+    .hint {
+      font-family: var(--mono);
+      font-size: 0.75rem;
+      color: var(--muted);
+      margin-top: 1.2rem;
+    }
+  </style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="topbar-left">
+    <a class="nav-link" href="./sgl-xpu-kernel-refactor.html">&larr; Full Post (.md)</a>
+    <a class="nav-link" href="../">Home</a>
+  </div>
+  <div class="topbar-right">
+    <button class="btn" id="btn-overview" title="Overview (G)">Overview (G)</button>
+    <button class="btn" id="btn-prev" title="Previous (←)">&larr;</button>
+    <span class="counter" id="counter">1 / 15</span>
+    <button class="btn" id="btn-next" title="Next (→ / Space)">&rarr;</button>
+  </div>
+</header>
+
+<main class="deck" id="deck">
+
+  <!-- Slide 1: Cover -->
+  <section class="slide active" data-title="Cover: Learning to Subtract in the Era of Vibe Coding">
+    <div class="slide-inner">
+      <div class="eyebrow">sgl-project/sgl-kernel-xpu · Dec 2026 · Intel Xe2 (Arc Pro B60)</div>
+      <h1 class="cover-title">Learning to Subtract in the Era of Vibe Coding</h1>
+      <p class="subtitle">SGL XPU Kernel Refactor: From Dtype &amp; Vec Dispatch to Unified Activation &amp; RMSNorm</p>
+      <div class="grid-4" style="margin-top: 1.4rem;">
+        <div class="card accent">
+          <div class="kpi-value green">-94.0%</div>
+          <div class="kpi-label"><code>RMSNorm.so</code> Footprint<br>22.36 MB &rarr; 1.35 MB (16.6&times;)</div>
+        </div>
+        <div class="card accent">
+          <div class="kpi-value accent">-56.9%</div>
+          <div class="kpi-label"><code>RMSNorm.cpp</code> LOC<br>1,196 &rarr; 516 lines</div>
+        </div>
+        <div class="card accent">
+          <div class="kpi-value green">1.59&times;</div>
+          <div class="kpi-label">Decode 2D <code>rmsnorm</code><br>Wall Time 7.03 &rarr; 4.43 &mu;s</div>
+        </div>
+        <div class="card accent">
+          <div class="kpi-value green">1.60&times;</div>
+          <div class="kpi-label">Strided 3D/4D Device Speedup<br><code>nd_range&lt;3&gt;</code>, Zero Int Div</div>
+        </div>
+      </div>
+      <p class="hint">Keys: <code>&larr;</code> / <code>&rarr;</code> / <code>Space</code> to navigate · Press <code>G</code> for slide overview</p>
+    </div>
+  </section>
+
+  <!-- Slide 2: Motivation -->
+  <section class="slide" data-title="Why Subtract in the Era of Vibe Coding">
+    <div class="slide-inner">
+      <div class="eyebrow">Motivation</div>
+      <h2 class="slide-title">AI Makes Adding Code Free — You Pay at Compile &amp; Run Time</h2>
+      <p class="lead">Fast kernel porting without periodic convergence accumulates four kinds of hidden debt:</p>
+      <div class="grid-2">
+        <div class="card red">
+          <div class="card-title"><span class="tag red">Bloat 01</span> Orthogonal Template Explosion</div>
+          <p>Per-op <code>dtype &times; weight_dtype &times; vec_size &times; iters &times; variant</code> Cartesian products force AOT builds to compile unreachable device code.</p>
+        </div>
+        <div class="card red">
+          <div class="card-title"><span class="tag red">Bloat 02</span> Fragmented Infra &amp; Subtle Bugs</div>
+          <p>Duplicated <code>aligned_vec</code> across AOT/JIT, hand-rolled width selectors missing outer strides, and uncached <code>dpcpp*</code> queries slowing decode launch.</p>
+        </div>
+        <div class="card red">
+          <div class="card-title"><span class="tag red">Bloat 03</span> Copy-Paste Ops &amp; <code>.so</code> Bloat</div>
+          <p>4 Activation files and 4 RMSNorm hierarchies multiply <code>.so</code> size, peak compile RSS, and CI build latency.</p>
+        </div>
+        <div class="card red">
+          <div class="card-title"><span class="tag red">Bloat 04</span> Local Patches Masking Hardware Bottlenecks</div>
+          <p>Only <code>fused_add_rmsnorm</code> got a <code>FastRowTag</code> 2D patch around GPU integer division; the other 3 norms and 3D/4D views kept paying the cost.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 3: Roadmap -->
+  <section class="slide" data-title="Refactor Roadmap (#609 → unify-norm)">
+    <div class="slide-inner">
+      <div class="eyebrow">Roadmap · Baseline = Pre-#609 (51c2527)</div>
+      <h2 class="slide-title">A Step-by-Step Subtraction Roadmap</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Stage</th>
+            <th>PR / Branch</th>
+            <th>Core Subtraction</th>
+            <th>Status</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <td><strong>Baseline</strong></td>
+            <td><code>51c2527</code></td>
+            <td>Pre-#609 baseline (per-op macros, uncached queries, 1,196-line RMSNorm)</td>
+            <td><span class="tag">Baseline</span></td>
+          </tr>
+          <tr>
+            <td><strong>Step 1</strong></td>
+            <td><code>#609</code></td>
+            <td>Unified dtype / bool / vec_size dispatch; constrain RMSNorm weight to <code>{input_t, float}</code></td>
+            <td><span class="tag green">Merged</span></td>
+          </tr>
+          <tr>
+            <td><strong>Step 2</strong></td>
+            <td><code>#615</code></td>
+            <td>Unified input checks (<code>CHECK_INPUT</code> / <code>CHECK_ALIGNMENT</code>), profiling helpers, cached env flags</td>
+            <td><span class="tag green">Merged</span></td>
+          </tr>
+          <tr>
+            <td><strong>Step 3</strong></td>
+            <td><code>#634</code></td>
+            <td>Shared AOT/JIT <code>aligned_vec.h</code>, unified <code>VecUtils.h</code>, per-<code>.so</code> cached <code>Device.h</code></td>
+            <td><span class="tag green">Merged</span></td>
+          </tr>
+          <tr>
+            <td><strong>Step 4</strong></td>
+            <td><code>#652</code></td>
+            <td><code>DISPATCH_ALIGNED_VEC_SIZE(MAX_VEC, VEC)</code> with compile-time <code>if constexpr</code> pruning</td>
+            <td><span class="tag amber">Open PR</span></td>
+          </tr>
+          <tr>
+            <td><strong>Step 5a</strong></td>
+            <td><code>refactor/unify-activation-kernels</code></td>
+            <td>Merged 4 Activation <code>.cpp/.so</code> files into <code>Activation.cpp</code> (819 &rarr; 454 lines)</td>
+            <td><span class="tag accent">Branch</span></td>
+          </tr>
+          <tr>
+            <td><strong>Step 5b</strong></td>
+            <td><code>refactor/unify-norm</code></td>
+            <td>4-in-1 <code>RMSNormKernel</code> + runtime <code>weight_offset</code> + <code>ITERS</code> buckets + <code>nd_range&lt;3&gt;</code> zero div</td>
+            <td><span class="tag accent">Branch</span></td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+  </section>
+
+  <!-- Slide 4: Dtype Dispatch -->
+  <section class="slide" data-title="a) Simplifying Dtype Dispatch (#609)">
+    <div class="slide-inner">
+      <div class="eyebrow">Part A · #609 · +805 / -1365 across 55 files</div>
+      <h2 class="slide-title">Dtype Dispatch: Decouple Type Mapping, Cut Weight Cartesian Products</h2>
+      <div class="grid-2">
+        <div class="card diff-bad">
+          <div class="card-title"><span class="tag red">Before</span> 4&times;4 Cartesian Product + Manual SYCL Mapping</div>
+<pre>// RMSNorm.cpp: instantiates 16 (input × weight) pairs
+SYCL_DISPATCH_FLOATING_TYPES(
+  at::ScalarType::Half, at::ScalarType::BFloat16,
+  input.scalar_type(), "RMSNorm", [&amp;]() {
+    SYCL_DISPATCH_WEIGHT_TYPES(
+      ..., weight_.scalar_type(), "RMSNorm", [&amp;]() {
+        RMSNormKernelImplInternal&lt;scalar_t, weight_t&gt;(...);
+      });
+});
+
+// per_token_quant_fp8.cpp: repeated std::conditional everywhere
+using sycl_scalar_t = typename std::conditional&lt;
+  std::is_same&lt;scalar_t, at::Half&gt;::value,
+  sycl::half, sycl::ext::oneapi::bfloat16&gt;::type;</pre>
+        </div>
+        <div class="card diff-good">
+          <div class="card-title"><span class="tag green">After</span> sycl_type_t + AT_DISPATCH_WEIGHT_TYPES</div>
+<pre>// Utils.h: shared type map + layered V1 / V2 / V3 sets
+template &lt;typename T&gt; using sycl_type_t = ...;
+#define SYCL_DISPATCH_FLOATING_TYPES_V1(T, N, ...) \
+  AT_DISPATCH_REDUCED_FLOATING_TYPES(T, N, SYCL_DISPATCH_BODY(__VA_ARGS__))
+
+// weight_t restricted to {input_t, float} (16 → 7 → 5 pairs)
+AT_DISPATCH_FLOATING_TYPES_V2(x.scalar_type(), kOp, [&amp;]() {
+  using input_t = scalar_t;
+  AT_DISPATCH_WEIGHT_TYPES(input_t, w.scalar_type(), kOp, [&amp;]() {
+    ...
+  });
+});</pre>
+          <p style="margin-top:0.55rem;">Also added <code>SGL_DISPATCH_BOOL / BOOL2 / BOOL3</code> and eliminated implicit <code>return / break</code> escapes from enclosing functions.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 5: Vec Infra (#634) -->
+  <section class="slide" data-title="b-1) Unifying Vector &amp; Device Infra (#634)">
+    <div class="slide-inner">
+      <div class="eyebrow">Part B-1 · #634 · 70 files (+689 / -882)</div>
+      <h2 class="slide-title">Unifying <code>aligned_vec</code>, <code>VecUtils.h</code>, and Cached <code>Device.h</code></h2>
+      <div class="grid-3">
+        <div class="card accent">
+          <div class="card-title">1. <code>aligned_vec.h</code></div>
+          <ul>
+            <li>Merges AOT <code>Utils.h</code>, JIT <code>memory.hpp</code>, and local pack structs</li>
+            <li>Installed into the wheel so AOT and JIT share one definition</li>
+            <li>Protected with layout <code>static_assert</code></li>
+          </ul>
+        </div>
+        <div class="card accent">
+          <div class="card-title">2. <code>VecUtils.h</code> (replaces <code>MemoryAccess.h</code>)</div>
+          <ul>
+            <li>Compile-time cap <code>kArchMaxVecBytes = 16</code> (128-bit)</li>
+            <li><code>get_vec_size(max_vec, {t1, t2, ...})</code> checks inner stride==1, pointer alignment, outer strides, and inner dim</li>
+            <li>Migrated 10+ AOT ops, eliminating missed-stride bugs</li>
+          </ul>
+        </div>
+        <div class="card accent">
+          <div class="card-title">3. Per-<code>.so</code> Cached <code>Device.h</code></div>
+          <ul>
+            <li>Removed uncached legacy IPEX-style <code>dpcpp*</code> queries</li>
+            <li>One-time thread-safe C++11 <code>static const</code> cache of all XPU devices</li>
+            <li>Removed ad-hoc <code>thread_local</code> cache in <code>Norm.h</code></li>
+          </ul>
+        </div>
+      </div>
+      <div class="card" style="margin-top:0.95rem;">
+<pre>// Before #634: per-op pickVecSizeForRow / get_vec_size + uncached runtime device queries
+// After #634: one call handles multi-tensor alignment and outer-stride constraints:
+const int vec_size = get_vec_size&lt;scalar_t&gt;({x, aux, weight});</pre>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 6: Vec Dispatch (#652) -->
+  <section class="slide" data-title="b-2) Compile-Time Vec Width Pruning (#652)">
+    <div class="slide-inner">
+      <div class="eyebrow">Part B-2 · #652 (Open) · 13 SYCL Kernels (+113 / -141)</div>
+      <h2 class="slide-title"><code>DISPATCH_ALIGNED_VEC_SIZE</code>: Prune Unreachable Widths at Compile Time</h2>
+      <div class="grid-2">
+        <div class="card diff-bad">
+          <div class="card-title"><span class="tag red">Before</span> Fixed Width Lists Instantiate Dead Templates</div>
+<pre>// SGL_DISPATCH_VEC_SIZE_SET(vec_size, (1, 2, 4, 8), ...)
+// Even for float (max_vec = 4) or double (max_vec = 2),
+// the compiler still instantiates VEC_SIZE = 8 (or 16)!
+
+// IndexedModulation.cpp also duplicated manual switch blocks:
+#define VEC_LAUNCH(N) case N: { ... break; }
+switch (vec_size) { VEC_LAUNCH(1); VEC_LAUNCH(2); ... }</pre>
+        </div>
+        <div class="card diff-good">
+          <div class="card-title"><span class="tag green">After</span> <code>if constexpr (_max_vec &gt;= W)</code></div>
+<pre>#define _SGL_DISPATCH_VEC_CASE(W, ...)   \
+  if constexpr (_max_vec &gt;= (W)) {       \
+    if (_vec == (W)) {                   \
+      constexpr uint32_t VEC_SIZE = (W); \
+      return (__VA_ARGS__)();            \
+    }                                    \
+  }
+
+DISPATCH_ALIGNED_VEC_SIZE(max_vec_size&lt;scalar_t&gt;(), vec_size, [&amp;] {
+  dispatch_rmsnorm_no_rstd_iters&lt;scalar_t, weight_t, VEC_SIZE&gt;(...);
+});</pre>
+        </div>
+      </div>
+      <div class="grid-3" style="margin-top:0.9rem;">
+        <div class="card">
+          <div class="card-title"><code>fp16 / bf16</code> (max = 8)</div>
+          <p>Prunes unreachable <code>VEC_SIZE = 16</code> in <code>TripleOps</code>, <code>per_token_quant_fp8</code>, and <code>SiluAndMulClamp</code>.</p>
+        </div>
+        <div class="card">
+          <div class="card-title"><code>fp32 / fp64</code> (max = 4 / 2)</div>
+          <p>Prunes unreachable <code>VEC=8</code> (fp32) and <code>VEC=4,8</code> (fp64) in <code>RMSNorm</code> and sampling kernels.</p>
+        </div>
+        <div class="card green">
+          <div class="card-title">Result: -17.6% Size, Zero Cost</div>
+          <p><code>RMSNorm.so</code> drops 9.87 MB &rarr; <strong>8.13 MB</strong>, plus it caught an FP32 <code>vec=8</code> perf trap.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 7: Bonus Perf Catch in #652 -->
+  <section class="slide" data-title="b-3) Bonus Catch: FP32 vec=8 Perf Trap (#652)">
+    <div class="slide-inner">
+      <div class="eyebrow">Part B-3 · #652 Bonus Win · ScaleResidualNormScaleShift.cpp (FP32)</div>
+      <h2 class="slide-title">Bonus Catch: FP32 <code>vec=8</code> (32B) Underperformed <code>vec=4</code> (16B) — 1.35&times;–1.67&times; Speedup</h2>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title"><span class="tag red">Bug</span> Hardcoded <code>cap = 8</code> Violated 16B LSC Limit</div>
+<pre>// Before: hardcoded 8 sent aligned FP32 to vec_size=8 (32B/thread)
+const int32_t vec_size = get_vec_size(8, {out, ...});
+SGL_DISPATCH_VEC_SIZE_SET(a.vec_size, (1, 2, 4, 8), ...);
+
+// After: honor 16B arch limit (FP32 -> vec_size=4)
+const int32_t vec_size = get_vec_size(
+    max_vec_size_for_bytes(x.element_size()), {out, ...});
+DISPATCH_ALIGNED_VEC_SIZE(max_vec_size&lt;T&gt;(), a.vec_size, ...);</pre>
+          <p style="margin-top:0.55rem;"><strong>Root cause</strong>: Xe2 per-work-item LSC loads/stores peak at <strong>128-bit (16B)</strong>. <code>float&times;8</code> (32B) splits transactions and raises register pressure, capping bandwidth at <strong>~265 GB/s</strong>; switching to <code>vec=4</code> lifts it to <strong>~393–434 GB/s</strong>.</p>
+        </div>
+        <div class="card green">
+          <div class="card-title">Arc Pro B60 (<code>bench_scale_residual_norm_scale_shift.py</code>)</div>
+          <table>
+            <thead>
+              <tr><th>DiT Shape (<code>fp32</code>)</th><th class="num"><code>vec=8</code> (ms / GB/s)</th><th class="num"><code>vec=4</code> (ms / GB/s)</th><th class="num">Speedup</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>(1024, 1536)</code></td><td class="num">0.0970 / 259.4</td><td class="hi">0.0580 / 433.7</td><td class="hi">1.67&times;</td></tr>
+              <tr><td><code>(1024, 3072)</code></td><td class="num">0.1786 / 281.8</td><td class="hi">0.1220 / 412.5</td><td class="hi">1.46&times;</td></tr>
+              <tr><td><code>(1024, 8192)</code></td><td class="num">0.4941 / 271.7</td><td class="hi">0.3647 / 368.0</td><td class="hi">1.35&times;</td></tr>
+              <tr><td><code>(8192, 3072)</code></td><td class="num">1.5118 / 266.3</td><td class="hi">1.0169 / 396.0</td><td class="hi">1.49&times;</td></tr>
+              <tr><td><code>(32760, 1536)</code></td><td class="num">3.0369 / 265.1</td><td class="hi">2.0182 / 398.9</td><td class="hi">1.50&times;</td></tr>
+              <tr><td><code>(32760, 5120)</code></td><td class="num">10.1456 / 264.5</td><td class="hi">6.8190 / 393.6</td><td class="hi">1.49&times;</td></tr>
+              <tr><td><code>(32760, 8192)</code></td><td class="num">16.2116 / 264.9</td><td class="hi">10.9231 / 393.1</td><td class="hi">1.48&times;</td></tr>
+            </tbody>
+          </table>
+          <p style="margin-top:0.5rem;">Unifying around <code>kArchMaxVecBytes = 16</code> both shrinks binaries and eliminates silent magic-number regressions.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 8: Activation Refactor -->
+  <section class="slide" data-title="c-1) Unifying Activation Kernels">
+    <div class="slide-inner">
+      <div class="eyebrow">Part C-1 · refactor/unify-activation-kernels</div>
+      <h2 class="slide-title">Activation: Merging 4 Standalone <code>.cpp / .so</code> Files into <code>Activation.cpp</code></h2>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">Before vs After Consolidation</div>
+          <table>
+            <thead>
+              <tr><th>Source File / Target</th><th class="num">LOC</th><th class="num">.so Size</th></tr>
+            </thead>
+            <tbody>
+              <tr><td><code>TripleOps.cpp</code> (silu/gelu/gelu_tanh)</td><td class="num">303</td><td class="num">403,832 B</td></tr>
+              <tr><td><code>SiluAndMulClamp.cpp</code></td><td class="num">164</td><td class="num">152,920 B</td></tr>
+              <tr><td><code>SigmoidMul.cpp</code></td><td class="num">135</td><td class="num">130,256 B</td></tr>
+              <tr><td><code>SwigluAlphaLimit.cpp</code></td><td class="num">217</td><td class="num">116,632 B</td></tr>
+              <tr><td><strong>Before Total (4 <code>.so</code> files)</strong></td><td class="num"><strong>819</strong></td><td class="num"><strong>803,640 B</strong></td></tr>
+              <tr><td><strong><code>Activation.cpp</code> (1 <code>.so</code> file)</strong></td><td class="num" style="color:var(--green);"><strong>454 (-44.6%)</strong></td><td class="num hi">553,744 B (-31.1%)</td></tr>
+            </tbody>
+          </table>
+        </div>
+        <div class="card diff-good">
+          <div class="card-title"><span class="tag green">Core Abstraction</span> <code>ActivationKind</code> + <code>ActivationOp&lt;Kind&gt;</code></div>
+<pre>enum class ActivationKind : int32_t {
+  kSilu, kGelu, kGeluTanh, kSiluClamp,
+  kSigmoidMul, kSwigluGptOss,
+};
+
+template &lt;typename scalar_t, ActivationKind Kind, int N&gt;
+struct ActivationAndMulKernel { ... };
+
+// All four *_and_mul* ops share one kernel &amp; launcher:
+void silu_and_mul(Tensor&amp; out, Tensor&amp; in) {
+  launch_activation_and_mul&lt;ActivationKind::kSilu&gt;(out, in);
+}
+void silu_and_mul_clamp(Tensor&amp; out, Tensor&amp; in, double lim) {
+  launch_activation_and_mul&lt;ActivationKind::kSiluClamp&gt;(out, in, ...);
+}</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 9: Norm Refactor -->
+  <section class="slide" data-title="c-2) 4-in-1 RMSNorm &amp; ITERS Bucketing">
+    <div class="slide-inner">
+      <div class="eyebrow">Part C-2 · refactor/unify-norm · 1,196 → 516 lines (-56.9%)</div>
+      <h2 class="slide-title">RMSNorm: 4-in-1 Kernel, Runtime <code>weight_offset</code>, and <code>ITERS</code> Buckets</h2>
+      <div class="grid-2">
+        <div class="card">
+          <div class="card-title">Four Cuts That Shrank <code>.so</code> by 94%</div>
+          <ul>
+            <li><strong>4-in-1 Kernel</strong>: collapsed <code>RMSNormNoRstdForward</code>, <code>GemmaRMSNorm*</code>, and <code>AddNoRstdForward</code> mixins into one <code>RMSNormKernel&lt;scalar_t, weight_t, vec_size, ITERS, AddResidual, CacheInputs&gt;</code>.</li>
+            <li><strong>Runtime <code>weight_offset</code></strong>: passing <code>0.0f</code> vs <code>1.0f</code> as a scalar cuts Gemma AOT binaries in <strong>half</strong>.</li>
+            <li><strong>Tighter dtype set</strong>: switched main entries to <code>AT_DISPATCH_FLOATING_TYPES_V2</code> (dropping <code>fp64</code>), narrowing pairs from 7 to 5.</li>
+            <li><strong><code>ITERS</code> buckets 9 &rarr; 4</strong>: narrowed <code>{1..8} + uncached</code> to <code>{1, 4, 8} + uncached</code>; dropping <code>ITERS = 2</code> alone saved another <strong>17.6%</strong>.</li>
+          </ul>
+        </div>
+        <div class="card diff-good">
+          <div class="card-title"><span class="tag green">After</span> Unified <code>RMSNorm.cpp</code> Dispatch</div>
+<pre>#define DISPATCH_RMSNORM_ITERS(VEC)                   \
+  if (iters &lt;= 1)       SUBMIT_RMSNORM_CASE(VEC, 1, true);  \
+  else if (iters &lt;= 4)  SUBMIT_RMSNORM_CASE(VEC, 4, true);  \
+  else if (iters &lt;= 8)  SUBMIT_RMSNORM_CASE(VEC, 8, true);  \
+  else                  SUBMIT_RMSNORM_CASE(VEC, 1, false);
+
+// All 4 public entries route to launch_norm&lt;Kind&gt;:
+void rmsnorm(...)                 { launch_norm&lt;NormKind::kRMSNorm&gt;(...); }
+void fused_add_rmsnorm(...)       { launch_norm&lt;NormKind::kFusedAddRMSNorm&gt;(...); }
+void gemma_rmsnorm(...)           { launch_norm&lt;NormKind::kGemmaRMSNorm&gt;(...); }
+void gemma_fused_add_rmsnorm(...) { launch_norm&lt;NormKind::kGemmaFusedAddRMSNorm&gt;(...); }</pre>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 10: Multi-dim & Eliminating Integer Div -->
+  <section class="slide" data-title="d) Multi-Dim Support &amp; Zero GPU Integer Division">
+    <div class="slide-inner">
+      <div class="eyebrow">Part D · Multi-Dimensional Tensor Support</div>
+      <h2 class="slide-title">Replacing <code>RowStrides</code> with SYCL <code>nd_range&lt;3&gt;</code> — Zero GPU Integer Div</h2>
+      <div class="grid-2">
+        <div class="card diff-bad">
+          <div class="card-title"><span class="tag red">Before</span> 1D Grid + 4 Integer Div/Mod per Work-Item</div>
+          <p><strong>Intel Xe has no hardware integer divider</strong>; every <code>/</code> and <code>%</code> expands to software emulation — even for plain 2D or contiguous 3D tensors:</p>
+<pre>index_t combined_inner = inner0_size * inner1_size;
+index_t outer_idx  = row / combined_inner;
+index_t rem        = row % combined_inner;
+index_t inner0_idx = rem / inner1_size;
+index_t inner1_idx = rem % inner1_size;
+return outer_idx * batch_stride
+     + inner0_idx * inner0_stride
+     + inner1_idx * inner1_stride;</pre>
+          <p style="margin-top:0.4rem;">And <code>fused_add_rmsnorm</code> rejected non-contiguous 3D/4D inputs altogether.</p>
+        </div>
+        <div class="card diff-good">
+          <div class="card-title"><span class="tag green">After</span> <code>RowLayout</code> + <code>nd_range&lt;3&gt;</code> Pure Multiply-Add</div>
+          <p>Flattenable tensors fold to <code>(rows, 1, 1)</code> on host; strided 3D/4D views map directly to 3D grid groups:</p>
+<pre>// Host: RowLayout::from_tensors(x, aux)
+if (is_flat(input) &amp;&amp; is_flat(aux))
+  return {rows, 1, 1, {plane, in_s, 0, 0, aux_s, 0, 0}};
+return {d0, d1, d2, {plane, in_s0, in_s1, in_s2, ...}};
+
+// Device (sycl::nd_item&lt;3&gt;): ZERO integer division!
+const int64_t x_off = d0 * params.in_stride0
+                    + d1 * params.in_stride1
+                    + d2 * params.in_stride2;</pre>
+          <p style="margin-top:0.4rem;">All 4 RMSNorm variants now natively support 2D / 3D / 4D strided tensors.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 11: .so Size Waterfall -->
+  <section class="slide" data-title=".so Size Evolution Waterfall">
+    <div class="slide-inner">
+      <div class="eyebrow">Binary Footprint · libsgl-ops-sycl-RMSNorm.so (Release · Xe2 / BMG)</div>
+      <h2 class="slide-title"><code>.so</code> Footprint Across Stages: 22.36 MB &rarr; 1.35 MB (16.6&times; Smaller)</h2>
+      <div class="card" style="padding: 1.15rem 1.35rem;">
+        <div class="bar-row">
+          <div class="bar-label">0. Base (pre-#609)<small>51c2527 · 1,196 LOC</small></div>
+          <div class="bar-track"><div class="bar-fill" style="width:100%; background:linear-gradient(90deg,#fb7185,#f43f5e);">21.33 MiB</div></div>
+          <div class="bar-stat">22,361,096 B</div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">1. #609 Dtype/Vec Dispatch<small>05241ce · 16 → 7 dtype pairs</small></div>
+          <div class="bar-track"><div class="bar-fill" style="width:44.1%; background:linear-gradient(90deg,#fbbf24,#f59e0b);">9.41 MiB</div></div>
+          <div class="bar-stat">9,870,128 B <span style="color:var(--green);">(-55.9%)</span></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">2–3. #615 &amp; #634 Infra<small>8e6995b · VecUtils / Device.h</small></div>
+          <div class="bar-track"><div class="bar-fill" style="width:44.1%; background:linear-gradient(90deg,#93c5fd,#60a5fa);">9.41 MiB</div></div>
+          <div class="bar-stat">9,867,608 B <span style="color:var(--muted);">(~0%)</span></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">4. #652 Aligned Vec Dispatch<small>c3ac38e · if constexpr pruning</small></div>
+          <div class="bar-track"><div class="bar-fill" style="width:36.3%; background:linear-gradient(90deg,#60a5fa,#3b82f6);">7.75 MiB</div></div>
+          <div class="bar-stat">8,126,448 B <span style="color:var(--green);">(-17.6%)</span></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">5. unify-norm v1<small>93d2739 · 4-in-1 + ITERS {1,2,4,8}</small></div>
+          <div class="bar-track"><div class="bar-fill" style="width:7.3%; min-width:54px; background:linear-gradient(90deg,#6ee7b7,#34d399);">1.56M</div></div>
+          <div class="bar-stat">1,638,680 B <span style="color:var(--green);">(-83.4%)</span></div>
+        </div>
+        <div class="bar-row">
+          <div class="bar-label">6. unify-norm v2<small>d935c3b · drop ITERS=2 · 516 LOC</small></div>
+          <div class="bar-track"><div class="bar-fill" style="width:6.0%; min-width:54px; background:linear-gradient(90deg,#34d399,#10b981);">1.29M</div></div>
+          <div class="bar-stat"><strong>1,350,224 B</strong> <span style="color:var(--green);">(-94.0%)</span></div>
+        </div>
+      </div>
+      <p class="lead" style="margin-top:0.85rem;"><code>.text</code> shrank from <code>13.15 MB</code> to <code>839 KB</code> (15.7&times;); Activation binaries also dropped from 4 files (<code>804 KB</code>) to 1 file (<code>554 KB</code>, -31.1%).</p>
+    </div>
+  </section>
+
+  <!-- Slide 12: Performance Comparison I -->
+  <section class="slide" data-title="Performance I: rmsnorm &amp; gemma_rmsnorm">
+    <div class="slide-inner">
+      <div class="eyebrow">Performance · Intel Arc Pro B60 (Xe2) · bfloat16</div>
+      <h2 class="slide-title">Eliminating GPU Integer Div Speeds Up 2D &amp; 3D/4D Norm by 1.23&times;–1.60&times;</h2>
+      <table>
+        <thead>
+          <tr>
+            <th>Op &amp; Shape (<code>bf16</code>)</th>
+            <th class="num">Base <code>51c2527</code><br>Wall / Dev (&mu;s)</th>
+            <th class="num"><code>#634</code> <code>8e6995b</code><br>Wall / Dev (&mu;s)</th>
+            <th class="num"><code>#652</code> <code>c3ac38e</code><br>Wall / Dev (&mu;s)</th>
+            <th class="num"><code>unify-norm</code><br>Wall / Dev (&mu;s)</th>
+            <th class="num">Speedup (vs Base)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>rmsnorm</code> 2D <code>1&times;2048</code> (decode)</td><td class="num">7.03 / 2.25</td><td class="num">5.49 / 2.24</td><td class="num">6.25 / 1.67</td><td class="hi">4.43 / 1.75</td><td class="hi">1.59&times; / 1.29&times;</td></tr>
+          <tr><td><code>rmsnorm</code> 2D <code>1024&times;2048</code></td><td class="num">20.89 / 12.68</td><td class="num">20.94 / 10.03</td><td class="num">20.94 / 12.33</td><td class="hi">20.00 / 8.55</td><td class="hi">1.04&times; / 1.48&times;</td></tr>
+          <tr><td><code>rmsnorm</code> 3D <code>256&times;32&times;128</code> (nc)</td><td class="num">18.85 / 13.48</td><td class="num">18.70 / 16.91</td><td class="num">18.85 / 12.70</td><td class="hi">15.31 / 9.70</td><td class="hi">1.23&times; / 1.39&times;</td></tr>
+          <tr><td><code>rmsnorm</code> 3D <code>512&times;32&times;128</code> (nc)</td><td class="num">32.19 / 33.37</td><td class="num">32.45 / 23.64</td><td class="num">32.24 / 29.09</td><td class="hi">25.62 / 21.27</td><td class="hi">1.26&times; / 1.57&times;</td></tr>
+          <tr><td><code>rmsnorm</code> 4D <code>8&times;64&times;16&times;128</code> (contig)</td><td class="num">18.44 / 13.01</td><td class="num">18.49 / 15.95</td><td class="num">18.49 / 12.62</td><td class="hi">14.92 / 9.28</td><td class="hi">1.24&times; / 1.40&times;</td></tr>
+          <tr><td><code>rmsnorm</code> 4D <code>16&times;128&times;16&times;128</code> (nc)</td><td class="num">59.48 / 53.85</td><td class="num">59.53 / 59.42</td><td class="num">59.48 / 48.87</td><td class="hi">46.88 / 33.65</td><td class="hi">1.27&times; / 1.60&times;</td></tr>
+          <tr><td><code>rmsnorm</code> 3D <code>1024&times;16&times;64</code> (nc)</td><td class="num">32.14 / 27.15</td><td class="num">32.24 / 24.84</td><td class="num">32.19 / 30.73</td><td class="hi">25.21 / 18.24</td><td class="hi">1.27&times; / 1.49&times;</td></tr>
+          <tr><td><code>gemma_rmsnorm</code> <code>1&times;2048</code></td><td class="num">7.08 / 2.33</td><td class="num">—</td><td class="num">—</td><td class="hi">4.48 / 1.76</td><td class="hi">1.58&times; / 1.33&times;</td></tr>
+          <tr><td><code>gemma_rmsnorm</code> 4D <code>16&times;128&times;16&times;128</code> (nc)</td><td class="num">59.84 / 48.59</td><td class="num">—</td><td class="num">—</td><td class="hi">46.82 / 42.08</td><td class="hi">1.28&times; / 1.15&times;</td></tr>
+        </tbody>
+      </table>
+      <div class="grid-2" style="margin-top:0.85rem;">
+        <div class="card green">
+          <div class="card-title">Why Device Time Drops up to 1.60&times;</div>
+          <p>On narrow rows (<code>head_dim = 64 / 128</code>), the 4 emulated integer div/mod ops in <code>compute_row_offset</code> were a major share of runtime. Moving to <code>nd_range&lt;3&gt;</code> removes them completely.</p>
+        </div>
+        <div class="card accent">
+          <div class="card-title">Why Decode <code>1&times;2048</code> Wall Time Is 1.59&times; Faster</div>
+          <p>Small batches are host-bound: unified <code>launch_norm</code> drops redundant <code>NormConfig</code> setup and <code>std::gcd</code>, shortening CPU dispatch latency.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 13: Performance Comparison II & Trade-offs -->
+  <section class="slide" data-title="Performance II: fused_add &amp; Trade-offs">
+    <div class="slide-inner">
+      <div class="eyebrow">Trade-offs &amp; Verification</div>
+      <h2 class="slide-title">Zero Regression on <code>#652</code> / <code>ITERS=2</code>; 2D <code>fused_add</code> Parity for Full Unification</h2>
+      <table>
+        <thead>
+          <tr>
+            <th><code>fused_add_rmsnorm</code> (<code>bf16</code>)</th>
+            <th class="num">Base <code>51c2527</code><br>Wall / Dev (&mu;s)</th>
+            <th class="num"><code>#652</code> <code>c3ac38e</code><br>Wall / Dev (&mu;s)</th>
+            <th class="num"><code>unify</code> (<code>{1,2,4,8}</code>)<br>Wall / Dev (&mu;s)</th>
+            <th class="num"><code>unify</code> (<code>{1,4,8}</code>)<br>Wall / Dev (&mu;s)</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr><td><code>1&times;2048</code> (decode)</td><td class="num">5.00 / 1.35</td><td class="num">5.05 / 1.26</td><td class="num">5.16 / 1.34</td><td class="num">5.18 / 1.33</td></tr>
+          <tr><td><code>20&times;2048</code></td><td class="num">5.26 / 1.36</td><td class="num">5.26 / 1.72</td><td class="num">5.31 / 1.77</td><td class="num">5.37 / 1.43</td></tr>
+          <tr><td><code>128&times;2048</code></td><td class="num">7.81 / 3.06</td><td class="num">7.86 / 2.48</td><td class="num">8.07 / 3.48</td><td class="num">8.15 / 2.86</td></tr>
+          <tr><td><code>1024&times;2048</code></td><td class="num">27.03 / 9.37</td><td class="num">27.01 / 9.40</td><td class="num">27.81 / 10.55</td><td class="num">27.76 / 10.44</td></tr>
+          <tr><td><code>1024&times;8192</code> (prefill)</td><td class="num">133.70 / 158.33</td><td class="num">133.54 / 158.64</td><td class="num">134.43 / 158.59</td><td class="num">134.69 / 160.78</td></tr>
+        </tbody>
+      </table>
+      <div class="grid-2" style="margin-top:0.9rem;">
+        <div class="card accent">
+          <div class="card-title">Why <code>{1,2,4,8}</code> vs <code>{1,4,8}</code> Is Practically Identical</div>
+          <p>Folding <code>ITERS = 2</code> into <code>ITERS = 4</code> stays within ~0.1 &mu;s measurement noise while cutting another <strong>17.6%</strong> off <code>.so</code> size.</p>
+        </div>
+        <div class="card amber">
+          <div class="card-title">Reading the ~0.1–0.7 &mu;s Delta on 2D <code>fused_add_rmsnorm</code></div>
+          <p>Baseline had a bespoke <code>FastRowTag</code> 1D <code>uint32_t</code> path only for this op. The unified path stays at <strong>96%–99%</strong> on 2D in exchange for a <strong>16.6&times; smaller <code>.so</code></strong> and native <strong>3D/4D strided support</strong>.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 14: Misc Fixes Caught During Refactor -->
+  <section class="slide" data-title="Collateral Fixes Caught Along the Way (Misc)">
+    <div class="slide-inner">
+      <div class="eyebrow">Misc · Collateral Bug &amp; Hygiene Fixes</div>
+      <h2 class="slide-title">Hidden Bugs Surfaced While Subtracting</h2>
+      <div class="grid-3">
+        <div class="card red">
+          <div class="card-title"><span class="tag red">Numerics</span> <code>fused_sigmoid_mul</code></div>
+          <p>Previously rounded <code>sigmoid(gate)</code> to <code>bf16/fp16</code> by default. Now computes in FP32 with a single cast on store (matching Triton), with explicit <code>round_sigmoid=False</code>.</p>
+        </div>
+        <div class="card red">
+          <div class="card-title"><span class="tag red">Control Flow</span> Implicit <code>return</code> Macros</div>
+          <p>Legacy <code>SYCL_DISPATCH_*</code> returned directly from the enclosing function, silently skipping post-dispatch code. Replaced with IIFE lambdas.</p>
+        </div>
+        <div class="card amber">
+          <div class="card-title"><span class="tag amber">Systems</span> Cross-DSO Cache &amp; <code>getenv</code></div>
+          <p>Replaced cross-DSO-segfaulting <code>std::call_once</code> in <code>Device.h</code> with C++11 <code>static const</code>; cached FMHA's hot-path <code>std::getenv</code>.</p>
+        </div>
+        <div class="card accent">
+          <div class="card-title"><span class="tag accent">Bounds</span> <code>get_vec_size</code> &amp; Overlap</div>
+          <p>Fail-fast on invalid <code>vec_size</code> instead of silent scalar fallback; flattened <code>[H, 1]</code> params; added <code>assert_no_overlap</code> in RMSNorm.</p>
+        </div>
+        <div class="card green">
+          <div class="card-title"><span class="tag green">Dead Code</span> <code>per_token_quant_fp8</code></div>
+          <p>Entry guarantees <code>hidden % 4 == 0</code>; pruning <code>VEC=1/2/16</code> via <code>if constexpr (VEC_SIZE &gt;= 4)</code> shrank <code>.so</code> from <code>293 KB &rarr; 188 KB</code> (<strong>-36.1%</strong>).</p>
+        </div>
+        <div class="card accent">
+          <div class="card-title"><span class="tag accent">Bench Hygiene</span> <code>bench_jit_rmsnorm.py</code></div>
+          <p>Fixed 1D <code>weight</code> traffic counted as <code>B&times;H</code> (~50% BW overestimate) and moved <code>input.clone()</code> out of the timed <code>do_bench</code> lambda.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+
+  <!-- Slide 15: Takeaways -->
+  <section class="slide" data-title="Takeaways: Four Rules of Subtraction">
+    <div class="slide-inner">
+      <div class="eyebrow">Takeaways</div>
+      <h2 class="slide-title">Four Rules of Subtraction in the Era of Vibe Coding</h2>
+      <div class="grid-2">
+        <div class="card accent">
+          <div class="card-title">01 · Cut Orthogonal Axes First</div>
+          <p>Watch the Cartesian product <code>dtype &times; weight_dtype &times; vec_size &times; iters &times; variant</code>. Use a runtime scalar (<code>weight_offset</code>) instead of doubling AOT binaries.</p>
+        </div>
+        <div class="card accent">
+          <div class="card-title">02 · Prune with <code>if constexpr</code>, Centralize Contracts</div>
+          <p><code>DISPATCH_ALIGNED_VEC_SIZE</code>, <code>VecUtils.h</code>, and <code>Device.h</code> keep alignment and device limits in one place — shrinking binaries and catching bugs like FP32 <code>vec=8</code>.</p>
+        </div>
+        <div class="card green">
+          <div class="card-title">03 · Work With the Hardware, Not Around It</div>
+          <p>Xe has no hardware integer divider — delegating 3D/4D indexing to <code>nd_range&lt;3&gt;</code> beats maintaining a bespoke <code>FastRowTag</code> patch.</p>
+        </div>
+        <div class="card green">
+          <div class="card-title">04 · Measure Every Cut</div>
+          <p>Track LOC, <code>.so</code> footprint (<code>22.36 MB &rarr; 1.35 MB</code>), and both wall and device time on real hardware (Arc Pro B60).</p>
+        </div>
+      </div>
+      <div style="margin-top:1.25rem; display:flex; gap:0.75rem; flex-wrap:wrap;">
+        <a class="btn" href="./sgl-xpu-kernel-refactor.html" style="text-decoration:none;">Read Full Post &rarr;</a>
+        <a class="btn" href="../" style="text-decoration:none;">Back to Home</a>
+      </div>
+    </div>
+  </section>
+
+</main>
+
+<!-- Slide Overview Grid -->
+<div class="overview" id="overview">
+  <div class="overview-grid" id="overview-grid"></div>
+</div>
+
+<div class="progress-track"><div class="progress-fill" id="progress"></div></div>
+
+<script>
+  (function () {
+    const slides = Array.from(document.querySelectorAll(".slide"));
+    const counter = document.getElementById("counter");
+    const progress = document.getElementById("progress");
+    const btnPrev = document.getElementById("btn-prev");
+    const btnNext = document.getElementById("btn-next");
+    const btnOverview = document.getElementById("btn-overview");
+    const overview = document.getElementById("overview");
+    const overviewGrid = document.getElementById("overview-grid");
+
+    let current = 0;
+
+    function buildOverview() {
+      overviewGrid.innerHTML = "";
+      slides.forEach((s, idx) => {
+        const item = document.createElement("div");
+        item.className = "overview-item" + (idx === current ? " current" : "");
+        item.innerHTML =
+          '<div class="overview-num">SLIDE ' + String(idx + 1).padStart(2, "0") + "</div>" +
+          '<div class="overview-title">' + (s.dataset.title || "Slide " + (idx + 1)) + "</div>";
+        item.addEventListener("click", () => {
+          goTo(idx);
+          toggleOverview(false);
+        });
+        overviewGrid.appendChild(item);
+      });
+    }
+
+    function goTo(idx) {
+      const clamped = Math.max(0, Math.min(slides.length - 1, idx));
+      slides[current].classList.remove("active");
+      current = clamped;
+      slides[current].classList.add("active");
+      slides[current].scrollTop = 0;
+      counter.textContent = (current + 1) + " / " + slides.length;
+      progress.style.width = (((current + 1) / slides.length) * 100).toFixed(2) + "%";
+      btnPrev.disabled = current === 0;
+      btnNext.disabled = current === slides.length - 1;
+      history.replaceState(null, "", "#slide-" + (current + 1));
+      if (overview.classList.contains("open")) {
+        buildOverview();
+      }
+    }
+
+    function toggleOverview(force) {
+      const next = typeof force === "boolean" ? force : !overview.classList.contains("open");
+      overview.classList.toggle("open", next);
+      if (next) buildOverview();
+    }
+
+    btnPrev.addEventListener("click", () => goTo(current - 1));
+    btnNext.addEventListener("click", () => goTo(current + 1));
+    btnOverview.addEventListener("click", () => toggleOverview());
+
+    document.addEventListener("keydown", (e) => {
+      if (e.key === "g" || e.key === "G") {
+        toggleOverview();
+        return;
+      }
+      if (e.key === "Escape" && overview.classList.contains("open")) {
+        toggleOverview(false);
+        return;
+      }
+      if (overview.classList.contains("open")) return;
+      if (e.key === "ArrowRight" || e.key === "PageDown" || (e.key === " " && !e.shiftKey)) {
+        e.preventDefault();
+        goTo(current + 1);
+      } else if (e.key === "ArrowLeft" || e.key === "PageUp" || (e.key === " " && e.shiftKey)) {
+        e.preventDefault();
+        goTo(current - 1);
+      } else if (e.key === "Home") {
+        e.preventDefault();
+        goTo(0);
+      } else if (e.key === "End") {
+        e.preventDefault();
+        goTo(slides.length - 1);
+      }
+    });
+
+    let touchX = null;
+    document.addEventListener("touchstart", (e) => {
+      touchX = e.changedTouches[0].clientX;
+    }, { passive: true });
+    document.addEventListener("touchend", (e) => {
+      if (touchX === null) return;
+      const dx = e.changedTouches[0].clientX - touchX;
+      touchX = null;
+      if (Math.abs(dx) > 48) {
+        goTo(current + (dx < 0 ? 1 : -1));
+      }
+    }, { passive: true });
+
+    const m = location.hash.match(/^#slide-(\d+)$/);
+    goTo(m ? parseInt(m[1], 10) - 1 : 0);
+  })();
+</script>
+</body>
+</html>
