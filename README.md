@@ -6,8 +6,13 @@ Live URL (after deployment): https://mingfeima.github.io
 
 ## Posts
 
-Source: [`posts/cpu-gdn-chunk-kernel.md`](posts/cpu-gdn-chunk-kernel.md)  
-Published: [Optimizing GDN Chunk Prefill on Intel AMX CPU](https://mingfeima.github.io/posts/cpu-gdn-chunk-kernel.html)
+- **Learning to Subtract in the Era of Vibe Coding · SGL XPU Kernel Refactor**  
+  Source: [`posts/sgl-xpu-kernel-refactor.md`](posts/sgl-xpu-kernel-refactor.md) · [`posts/sgl-xpu-kernel-refactor-slides.html`](posts/sgl-xpu-kernel-refactor-slides.html)  
+  Published: [Full Post](https://mingfeima.github.io/posts/sgl-xpu-kernel-refactor.html) · [Interactive Web Slides](https://mingfeima.github.io/posts/sgl-xpu-kernel-refactor-slides.html)
+
+- **Optimizing GDN Chunk Prefill on Intel AMX CPU**  
+  Source: [`posts/cpu-gdn-chunk-kernel.md`](posts/cpu-gdn-chunk-kernel.md)  
+  Published: [Optimizing GDN Chunk Prefill on Intel AMX CPU](https://mingfeima.github.io/posts/cpu-gdn-chunk-kernel.html)
 
 Posts are Markdown + [Jekyll](https://jekyllrb.com/) (GitHub Pages builds them automatically).
 
