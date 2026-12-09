@@ -1,19 +1,20 @@
 # Xeon CPU MoE & GEMM 算子优化
 
-在 Intel Xeon AMX/AVX-512 CPU 上针对 SGLang 的 MoE 与量化 GEMM 算子实施一系列系统级与微架构级优化，涵盖 **MXFP4 W4A8 INT8 快路径**、**线程局部 `Workspace` 复用**、**Stage-1 激活融合与 `ic0` 移除**，以及 **累加缓冲栈上化与 INT4 K-loop 合并**，在 Decode 小 batch 与 Prefill 大 batch 场景下均取得显著加速。
+在 Intel Xeon AMX/AVX-512 CPU 上针对 SGLang 的 MoE 与量化 GEMM 算子实施一系列系统级与微架构级优化，涵盖 **MXFP4 W4A8 INT8 快路径**、**线程局部 `Workspace` 复用**、**Stage-1 激活融合与 `ic0` 移除**、**累加缓冲栈上化与 INT4 K-loop 合并**，以及 **L2 B-Cache Block Budget 调优与 `loop_2d` 统一**，在 Decode 小 batch 与 Prefill 大 batch 场景下均取得显著加速。
 
 ## Background
 
-在多核 Xeon CPU（如 40 核及以上）执行 MoE 与量化 GEMM 推理时，性能瓶颈主要来自四个方面：
+在多核 Xeon CPU（如 40 核及以上）执行 MoE 与量化 GEMM 推理时，性能瓶颈主要来自五个方面：
 
 1. **MXFP4 计算吞吐受限**：原有 `MXFP4_W4A16` 路径将权重解包为 BF16 后走 AMX-BF16 计算，无法利用 AMX-INT8（相对 AMX-BF16 2x 峰值算力）以及 VNNI4 更紧凑的权重/激活表示。
 2. **`>32 MB` 临时缓冲 `mmap` 抖动**：Linux x86_64 glibc 的动态 `M_MMAP_THRESHOLD` 上限为 32 MB。多核下 MoE/GEMM 每次调用通过 `at::empty` 申请的每线程临时解包缓冲（`B_tmp`、`dqB_tmp`、`A_tmp` 等）极易超过 32 MB，导致每次算子调用触发 `mmap()`、OpenMP 首次触页缺页中断以及析构时 `munmap()` + 多核 TLB shootdown，在 Decode 小 M 场景下引入 **~0.25–0.40 ms / layer** 固定开销。
 3. **Stage-1 中间张量访存冗余**：`FP8_W8A16`、`MXFP4_W4A16`、`INT4_W4A8` 等 MoE 路径原先后置执行激活函数，需要分配并读写 `[M * topk, 2 * N]` 的中间结果 `ic0`，在大 M Prefill 阶段增加可观的 L3/DDR 带宽压力。
 4. **内层循环 Cache 局部性不足**：每线程仅数 KB 的累加缓冲 `C_tmp` 走堆/Workspace 间接寻址；INT4 MoE Stage-1 对 `gate` 与 `up` 分开执行两次 `kci` 循环，导致量化激活切片 `A_k` 重复从缓存层级加载。
+5. **L2 权重 Cache Block 上限过保守**：`MAX_CACHE_BLOCK_SIZE` 原本硬编码为 `4`，在中小 `K`（如 `K = 512..2048`）的 FP8/MXFP4 GEMM 以及主流 MoE Stage-2（`N = 512/1024`，如 Qwen3.5-35B-A3B、GLM-5.3-Flash）下将每核 L2 B-cache 利用率截断至 12.5%–50%，导致激活 A 在 N 方向反复重读。
 
 ## Starting Points
 
-相关实现位于 [sgl-project/sglang](https://github.com/sgl-project/sglang) CPU 算子与量化层（基于 `main` `c20a239084` → `opt/mxfp4_w4a8` `762bb429d5`）：
+相关实现位于 [sgl-project/sglang](https://github.com/sgl-project/sglang) CPU 算子与量化层（基于 `main` `c20a239084` → `opt/mxfp4_w4a8` `aed22d3223`）：
 
 | Area | SGLang Path |
 |------|-------------|
@@ -48,6 +49,12 @@
 
 - **`C_tmp` 迁移至线程栈**：将固定尺寸、每线程仅几 KB 的累加器临时缓冲（`alignas(64) int32_t C32[BLOCK_M * BLOCK_N]`）从 `Workspace` 移回各 OpenMP 线程栈，消除指针间接寻址并提升 L1D 局部性。
 - **INT4 Stage-1 `kci` 循环合并**：将 `moe_int4.cpp` Stage-1 中原本独立的 `gate` 与 `up` 两个 `kci` 循环合并为单个 `kci` 循环，使每个量化激活块 `A_k` 与 group scale/zero 偏移在 L1/L2 Cache 中被 `B0_k` 和 `B1_k` 连续复用。
+
+### 5. L2 B-Cache Block Budget 调优与 `MXFP4_W4A8` `loop_2d` 统一（`aed22d3223`）
+
+- **保留 50% 每核 L2 预算并放开 `MAX_CACHE_BLOCK_SIZE` 至 `32`**：实测确认每核 L2 分配 50%（`1 MiB`）给常驻 B panels（留余量给流式 A 与硬件预取）在各 `K` 下综合最优（直接按 75% 给 B 会触发 L2 抖动）。将 `common.h` 中 `MAX_CACHE_BLOCK_SIZE` 从 `4` 放宽至 `32`，并对 FP8 / MXFP4 W4A16（解包后 2B BF16）在块数 `> 4` 时向下对齐到偶数（如 `K=2880` 时 `5 → 4`），避免奇数尾块导致 L2 过满。
+- **按实际 `get_cache_blocks` 精确分配 `B_tmp`**：将 `gemm_fp8.cpp`、`gemm_fp4.cpp`、`moe.cpp` 中原本按 `MAX_CACHE_BLOCK_SIZE * BLOCK_N * K` 过量申请的 `B_tmp` 改为按实际 `get_cache_blocks<T>` / `moe_btmp_elems_per_thread<T>` 计算，保证每线程 `B_tmp` 严格 `<= 1 MiB`，不因 `MAX_CACHE_BLOCK_SIZE` 提高而撑爆 `Workspace` 常驻上限。
+- **统一 `MXFP4_W4A8_INT8` MoE 循环与按 1B 口径计预算**：`moe_fp4.cpp` 中 `fused_experts_fp4_w4a8_int8_kernel_impl` 取消手写 `nbb/mb/nb` 循环及 `cached_expert`/`cached_nb` 缓存数组，直接复用 `loop_2d<int8_t>` 与 `moe_btmp_elems_per_thread<int8_t>(N, K)`（按解包后 `1B` `int8` 口径计 L2 预算，是 W4A16 的 2× 块数），并以 `do_unpack = use_brgemm && (mb == mb0 || expert_id != expert_ids[mb - 1])` 零开销判定解包。
 
 ## Benchmark Results（性能对比数据）
 
@@ -151,8 +158,207 @@
 | 256 | 1.165 | 0.615 | **1.90x** |
 | 1024 | 3.092 | 1.909 | **1.62x** |
 
+---
+
+### 6. L2 B-Cache Budget 调优增量对比（`762bb429d5` vs `aed22d3223`）
+
+在 40 核（`OMP_NUM_THREADS=40 OMP_PROC_BIND=close OMP_PLACES=cores taskset -c 0-39`）下，对比 `MAX_CACHE_BLOCK_SIZE=4`（`762bb429d5`）与 `MAX_CACHE_BLOCK_SIZE=32` + 精确 `B_tmp` 分配 + `MXFP4_W4A8` `loop_2d<int8_t>` 统一（`aed22d3223`），所有场景无性能回归：
+
+#### 量化 GEMM（FP8 Block / MXFP4 W4A16）
+
+| Operator & Shape (`M×N×K`) | `762bb429d5` (ms) | `aed22d3223` (ms) | Speedup |
+|---|---:|---:|---:|
+| `fp8_scaled_mm_cpu` `4096×4096×512` | 2.391 | 1.890 | **1.26x** |
+| `fp8_scaled_mm_cpu` `4096×4096×1024` | 3.930 | 2.194 | **1.79x** |
+| `fp8_scaled_mm_cpu` `4096×4096×2048` | 4.327 | 3.656 | **1.18x** |
+| `fp8_scaled_mm_cpu` `4096×4096×2880` | 4.449 | 4.374 | 1.02x |
+| `fp8_scaled_mm_cpu` `256×4096×1024` | 0.322 | 0.247 | **1.30x** |
+| `fp8_scaled_mm_cpu` `1×4096×2048` / `16×4096×2048` | 0.029 / 0.143 | 0.029 / 0.143 | 1.00x |
+| `mxfp4_scaled_mm_cpu` (W4A16) `4096×4096×1024` | 4.445 | 2.757 | **1.61x** |
+| `mxfp4_scaled_mm_cpu` (W4A16) `4096×4096×2048` | 4.790 | 4.101 | **1.17x** |
+| `mxfp4_scaled_mm_cpu` (W4A16) `256×4096×2048` | 0.421 | 0.375 | **1.12x** |
+
+#### MoE（主流模型 Stage-2 中小 `N` 显著受益）
+
+| Model & Shape | Quant Method | `762bb429d5` (ms) | `aed22d3223` (ms) | Speedup |
+|---|---|---:|---:|---:|
+| Qwen3.5-35B-A3B (`M=4096, E=256, topk=8, K=2048, N=512`) | `FP8_W8A16` | 28.464 | 22.277 | **1.28x** |
+| Qwen3.5-35B-A3B (`M=4096, E=256, topk=8, K=2048, N=512`) | `MXFP4_W4A16` | 26.436 | 20.631 | **1.28x** |
+| Qwen3.5-35B-A3B (`M=4096, E=256, topk=8, K=2048, N=512`) | `MXFP4_W4A8_INT8` | 15.609 | 12.330 | **1.27x** |
+| Qwen3.5-35B-A3B (`M=1`, Decode) | `MXFP4_W4A8_INT8` | 0.098 | 0.095 | 1.03x |
+| GLM-5.3-Flash (`M=4096, E=128, topk=8, K=4096, N=1024`) | `FP8_W8A16` | 71.425 | 59.644 | **1.20x** |
+| GLM-5.3-Flash (`M=4096, E=128, topk=8, K=4096, N=1024`) | `MXFP4_W4A16` | 71.857 | 57.940 | **1.24x** |
+| GLM-5.3-Flash (`M=4096, E=128, topk=8, K=4096, N=1024`) | `MXFP4_W4A8_INT8` | 44.436 | 36.351 | **1.22x** |
+| GLM-5.3-Flash (`M=1024`) | `FP8` / `W4A16` / `W4A8` | 32.43 / 30.87 / 17.06 | 30.10 / 27.89 / 15.80 | **1.08x–1.11x** |
+| gpt-oss-20b (`M=1024, E=32, topk=4, K=2880, N=2880`) | `MXFP4_W4A8_INT8` | 10.539 | 9.989 | **1.06x** |
+| gpt-oss-20b (`M=4096, E=32, topk=4, K=2880, N=2880`) | `MXFP4_W4A8_INT8` | 29.233 | 28.166 | **1.04x** |
+
+## Reproduce BKM（跨机性能复测指南）
+
+以下流程可用于在另一台 Xeon 机器（如 EMR / GNR / 7th Gen Xeon）上复现 `762bb429d5` vs `aed22d3223`（或 `main` vs `aed22d3223`）的正确性与性能数据。
+
+### 1. 环境检查与绑核准备
+
+1. **确认 CPU 拓扑与 L2 大小**：
+   ```bash
+   lscpu | grep -E "Model name|Socket|Core|Thread|NUMA|L1|L2|L3"
+   lscpu -C
+   numactl --hardware 2>/dev/null || true
+   ```
+   - 选定**同一 Socket / 同一 NUMA 节点**的连续物理核（避免跨 Socket/NUMA 与 SMT 超线程干扰）。例如 40 核机器绑定 `0-39` 或 `80-119`（配合 `numactl --cpunodebind=<node> --membind=<node>`）。
+   - 确认 CPU 频率策略为 `performance`（`/sys/devices/system/cpu/cpu0/cpufreq/scaling_governor`）。
+2. **确认运行库**：
+   - 如目标机已安装 Intel OpenMP（`libiomp5.so`）与 `libjemalloc.so`，在两轮 A/B 测试中保持相同的 `LD_PRELOAD` 与 `KMP_AFFINITY=granularity=fine,compact,1,0`；若使用 PyTorch 自带 `libgomp`，固定设置 `OMP_PROC_BIND=close OMP_PLACES=cores`。
+   - **A/B 对比时务必固定**：同一批物理核、同一 NUMA 节点、同一线程数、同一运行库与编译器选项。
+
+### 2. 编译 CPU Extension（`common_ops`）
+
+```bash
+export REPO_DIR=/path/to/sglang
+export BUILD_DIR=/tmp/build-sgl-cpu
+export PYTHON_BIN=/path/to/venv/bin/python
+
+cmake -S "$REPO_DIR/python/sglang/kernels/aot/csrc/cpu" -B "$BUILD_DIR" -G Ninja \
+  -DCMAKE_BUILD_TYPE=Release \
+  -DPython_EXECUTABLE="$PYTHON_BIN"
+ninja -C "$BUILD_DIR" -j "$(nproc)"
+```
+
+> 切换 commit 做 A/B 对比（如 `git checkout 762bb429d5` vs `git checkout aed22d3223`）后只需重新执行 `ninja -C "$BUILD_DIR" -j "$(nproc)"` 增量编译。
+
+### 3. 正确性校验（必跑）
+
+```bash
+OMP_NUM_THREADS=8 MKL_NUM_THREADS=8 \
+  PYTHONPATH="$REPO_DIR/python:$REPO_DIR/python/sglang/kernels/aot/python:$BUILD_DIR" \
+  "$PYTHON_BIN" -m pytest -q \
+    "$REPO_DIR/test/registered/cpu/test_moe.py" \
+    "$REPO_DIR/test/registered/cpu/test_gemm.py"
+```
+
+### 4. 一键性能复测脚本（FP8 / MXFP4 GEMM & MoE）
+
+```bash
+# 按目标机 NUMA 物理核修改 NTH 与 CORES（若可用 numactl，在 taskset 前加 numactl --membind=<node>）
+export NTH=40
+export CORES=0-39
+
+OMP_NUM_THREADS=$NTH MKL_NUM_THREADS=$NTH \
+OMP_PROC_BIND=close OMP_PLACES=cores \
+taskset -c $CORES \
+  env PYTHONPATH="$REPO_DIR/python:$REPO_DIR/python/sglang/kernels/aot/python:$BUILD_DIR" \
+  "$PYTHON_BIN" - <<'EOF'
+import math, time, statistics, torch, common_ops
+from sglang.srt.layers.amx_utils import CPUQuantMethod
+
+torch.set_num_threads(int(torch.get_num_threads()))
+torch.set_num_interop_threads(1)
+ops = torch.ops.sgl_kernel
+
+def bench(fn, warmup=4, iters=11):
+    with torch.inference_mode():
+        for _ in range(warmup):
+            out = fn()
+        ts = []
+        for _ in range(iters):
+            t0 = time.perf_counter()
+            out = fn()
+            ts.append((time.perf_counter() - t0) * 1e3)
+    return out, statistics.median(ts), min(ts), max(ts)
+
+print(f"Threads={torch.get_num_threads()} | PyTorch={torch.__version__}")
+print(f"{'Case':<38s} | {'med (ms)':>9s} | {'min-max (ms)':>15s}")
+print("-" * 70)
+
+# 1) FP8 Block GEMM
+for M, N, K in [
+    (1, 4096, 2048), (16, 4096, 2048), (256, 4096, 1024),
+    (4096, 4096, 512), (4096, 4096, 1024), (4096, 4096, 2048),
+    (4096, 4096, 2880), (4096, 4096, 4096),
+]:
+    torch.manual_seed(42)
+    a = torch.randn(M, K, dtype=torch.bfloat16) * 0.1
+    w = torch.randn(N, K).clamp(-4, 4).to(torch.float8_e4m3fn)
+    wp = ops.convert_weight_packed(w)
+    s = torch.rand(math.ceil(N / 128), math.ceil(K / 128), dtype=torch.float32) * 0.01
+    _, med, lo, hi = bench(
+        lambda: ops.fp8_scaled_mm_cpu(a, wp, s, [128, 128], None, torch.bfloat16, True),
+        warmup=4, iters=9 if M >= 1024 else 21,
+    )
+    print(f"{f'fp8_gemm {M}x{N}x{K}':<38s} | {med:9.3f} | {lo:6.3f}-{hi:6.3f}")
+
+# 2) MXFP4 W4A16 & W4A8_INT8 GEMM
+for M, N, K in [
+    (1, 4096, 2048), (16, 4096, 2048), (256, 4096, 2048),
+    (4096, 4096, 1024), (4096, 4096, 2048), (4096, 5760, 2880), (4096, 4096, 4096),
+]:
+    torch.manual_seed(42)
+    a = torch.randn(M, K, dtype=torch.bfloat16) * 0.1
+    w = torch.randint(0, 256, (N, K // 2), dtype=torch.uint8)
+    s = torch.randint(120, 130, (N, K // 32), dtype=torch.uint8)
+    iters = 9 if M >= 1024 else 21
+    wp16, sp16, _ = ops.convert_mxfp4_weight_packed(w, s, int(CPUQuantMethod.MXFP4_W4A16))
+    _, med, lo, hi = bench(lambda: ops.mxfp4_scaled_mm_cpu(a, wp16, sp16, None, True), warmup=4, iters=iters)
+    print(f"{f'fp4_w4a16_gemm {M}x{N}x{K}':<38s} | {med:9.3f} | {lo:6.3f}-{hi:6.3f}")
+    wp8, sp8, sh8 = ops.convert_mxfp4_weight_packed(w, s, int(CPUQuantMethod.MXFP4_W4A8_INT8))
+    _, med, lo, hi = bench(lambda: ops.mxfp4_w4a8_scaled_mm_cpu(a, wp8, sp8, sh8, None), warmup=4, iters=iters)
+    print(f"{f'fp4_w4a8_gemm {M}x{N}x{K}':<38s} | {med:9.3f} | {lo:6.3f}-{hi:6.3f}")
+
+# 3) MoE: Qwen3.5-35B-A3B / GLM-5.3-Flash / gpt-oss-20b
+for name, M, E, topk, K, N in [
+    ("qwen35_M1",     1, 256, 8, 2048,  512),
+    ("qwen35_M16",   16, 256, 8, 2048,  512),
+    ("qwen35_M1024",1024,256, 8, 2048,  512),
+    ("qwen35_M4096",4096,256, 8, 2048,  512),
+    ("glm53_M16",    16, 128, 8, 4096, 1024),
+    ("glm53_M1024", 1024,128, 8, 4096, 1024),
+    ("glm53_M4096", 4096,128, 8, 4096, 1024),
+    ("gptoss_M1",     1,  32, 4, 2880, 2880),
+    ("gptoss_M16",   16,  32, 4, 2880, 2880),
+    ("gptoss_M1024",1024, 32, 4, 2880, 2880),
+    ("gptoss_M4096",4096, 32, 4, 2880, 2880),
+]:
+    torch.manual_seed(42)
+    a = torch.randn(M, K, dtype=torch.bfloat16) * 0.1
+    tw, tid = torch.topk(torch.softmax(torch.randn(M, E), dim=-1), topk)
+    tid = tid.to(torch.int32)
+    iters = 5 if M >= 4096 else (9 if M >= 1024 else 25)
+
+    w1 = torch.randn(E, 2 * N, K).clamp(-4, 4).to(torch.float8_e4m3fn)
+    w2 = torch.randn(E, K, N).clamp(-4, 4).to(torch.float8_e4m3fn)
+    w1p, w2p = ops.convert_weight_packed(w1), ops.convert_weight_packed(w2)
+    w1s = torch.rand(E, math.ceil(2 * N / 128), math.ceil(K / 128), dtype=torch.float32) * 0.01
+    w2s = torch.rand(E, math.ceil(K / 128), math.ceil(N / 128), dtype=torch.float32) * 0.01
+    _, med, lo, hi = bench(lambda: ops.fused_experts_cpu(
+        a, w1p, w2p, tw, tid, False, int(CPUQuantMethod.FP8_W8A16),
+        w1s, w2s, None, None, [128, 128], None, None, None, None, True, None
+    ), warmup=3, iters=iters)
+    print(f"{f'fp8_moe {name}':<38s} | {med:9.3f} | {lo:6.3f}-{hi:6.3f}")
+
+    w1_4 = torch.randint(0, 256, (E, 2 * N, K // 2), dtype=torch.uint8)
+    w2_4 = torch.randint(0, 256, (E, K, N // 2), dtype=torch.uint8)
+    s1_4 = torch.randint(120, 130, (E, 2 * N, K // 32), dtype=torch.uint8)
+    s2_4 = torch.randint(120, 130, (E, K, N // 32), dtype=torch.uint8)
+    for qname, qm in [("fp4_w4a16", CPUQuantMethod.MXFP4_W4A16), ("fp4_w4a8", CPUQuantMethod.MXFP4_W4A8_INT8)]:
+        w1p4, w1s4, w1sh4 = ops.convert_mxfp4_weight_packed(w1_4, s1_4, int(qm))
+        w2p4, w2s4, w2sh4 = ops.convert_mxfp4_weight_packed(w2_4, s2_4, int(qm))
+        _, med, lo, hi = bench(lambda: ops.fused_experts_cpu(
+            a, w1p4, w2p4, tw, tid, False, int(qm),
+            w1s4, w2s4, w1sh4, w2sh4, [32], None, None, None, None, True, None
+        ), warmup=3, iters=iters)
+        print(f"{f'{qname}_moe {name}':<38s} | {med:9.3f} | {lo:6.3f}-{hi:6.3f}")
+EOF
+```
+
+### 5. 跨机复测核对项
+
+- **单核 L2 容量差异**：`get_cache_blocks` 默认按每核 `2 MiB L2 × 50% = 1 MiB` 计算（适配 SPR / EMR / GNR / 7th Gen Xeon 2 MiB/核私有或有效 L2）。若目标机为其他每核 L2 容量，请先核对 `lscpu -C` 的每核有效 L2。
+- **避免虚假抖动**：关注 `min-max` 区间；若某条 case 波动超过 5%，提高 `warmup` / `iters` 并检查是否有后台进程或睿频降频。
+- **对比 `762bb429d5` vs `aed22d3223`**：预期中小 `K` FP8/MXFP4 GEMM 提速 **1.15x–1.80x**，Qwen3.5 / GLM-5.3 Prefill MoE 提速 **1.20x–1.28x**，Decode 小 M 与大 `K`（`K >= 2880`）持平或略优，无回归。
+
 ## Key Takeaways（核心结论）
 
 - **Decode 小 M（`M <= 64`）**：`Workspace` 复用彻底消除了 40 核下超过 32 MB 的高频 `mmap`/`munmap` 与缺页开销，各量化 MoE 与 GEMM 算子普遍提速 **1.5x–3.5x**（如 INT4 MoE `M=1` **3.50x**、FP8 MoE `M=1` **2.51x**、MXFP4 W4A16 MoE `M=1` **2.32x**、INT4 GEMM `M=64` **3.14x**）。
 - **Prefill 大 M（`M >= 256`）**：Stage-1 激活融合、移除 `ic0`、`C_tmp` 栈上化与 INT4 `kci` 循环合并带来稳定带宽与算子收益，W4A16 / FP8 / INT4 / INT8 / BF16 MoE 均获得 **1.09x–1.20x** 加速。
+- **L2 B-Cache Block Budget 调优**：将 `MAX_CACHE_BLOCK_SIZE` 放宽至 `32`（配合 FP8/W4A16 偶数对齐、按实际 `get_cache_blocks` 分配 `B_tmp`、`MXFP4_W4A8` 统一走 `loop_2d<int8_t>`），在不增加每线程 L2/Workspace 占用上限的前提下，使中小 `K` FP8/MXFP4 GEMM 进一步提速 **1.12x–1.79x**，主流 MoE（Qwen3.5 / GLM-5.3）Prefill 进一步提速 **1.20x–1.28x**。
 - **MXFP4 `W4A8_INT8` 快路径**：结合 AMX-INT8 算力优势与上述公共优化，在 `gpt-oss-20b` Layer 20 MoE 上相对 `main` W4A16 实现全 batch **1.61x–4.79x** 提速，在 `4096×4096` GEMM 上实现 **1.98x–4.18x** 提速。
