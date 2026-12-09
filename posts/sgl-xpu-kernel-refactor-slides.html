@@ -9,26 +9,29 @@
   <link href="https://fonts.googleapis.com/css2?family=Inter:wght@400;500;600;700;800&family=JetBrains+Mono:wght@400;500;600&display=swap" rel="stylesheet">
   <style>
     :root {
-      --bg: #0d1117;
-      --surface: #161b22;
-      --surface-elev: #1c222b;
-      --code-bg: #0d1117;
-      --text: #e6edf3;
-      --muted: #8b949e;
-      --accent: #58a6ff;
-      --accent-soft: rgba(88, 166, 255, 0.12);
-      --green: #3fb950;
-      --green-soft: rgba(63, 185, 80, 0.12);
-      --red: #f85149;
-      --red-soft: rgba(248, 81, 73, 0.12);
-      --amber: #d29922;
-      --amber-soft: rgba(210, 153, 34, 0.14);
-      --purple: #d2a8ff;
-      --border: #30363d;
-      --border-subtle: rgba(240, 246, 252, 0.08);
+      --bg: #ffffff;
+      --bg-canvas: #f8fafc;
+      --surface: #ffffff;
+      --surface-elev: #f6f8fa;
+      --code-bg: #f6f8fa;
+      --text: #1f2328;
+      --text-body: #32383f;
+      --muted: #656d76;
+      --accent: #2563eb;
+      --accent-soft: rgba(37, 99, 235, 0.08);
+      --green: #16a34a;
+      --green-soft: rgba(22, 163, 74, 0.10);
+      --red: #dc2626;
+      --red-soft: rgba(220, 38, 38, 0.09);
+      --amber: #d97706;
+      --amber-soft: rgba(217, 119, 6, 0.10);
+      --inline-code: #b45309;
+      --inline-code-bg: rgba(180, 83, 9, 0.08);
+      --border: #e5e7eb;
+      --border-strong: #d0d7de;
       --radius: 12px;
       --mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, monospace;
-      --sans: "Inter", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+      --sans: "Inter", -apple-system, BlinkMacSystemFont, "PingFang SC", "Noto Sans SC", "Segoe UI", sans-serif;
     }
 
     * { box-sizing: border-box; }
@@ -37,9 +40,9 @@
       padding: 0;
       height: 100%;
       background:
-        radial-gradient(ellipse 70% 45% at 50% -10%, rgba(88, 166, 255, 0.14), transparent 65%),
-        radial-gradient(ellipse 50% 40% at 90% 105%, rgba(63, 185, 80, 0.07), transparent 60%),
-        var(--bg);
+        radial-gradient(ellipse 75% 45% at 50% -10%, rgba(37, 99, 235, 0.06), transparent 65%),
+        radial-gradient(ellipse 50% 40% at 92% 105%, rgba(22, 163, 74, 0.05), transparent 60%),
+        var(--bg-canvas);
       color: var(--text);
       font-family: var(--sans);
       overflow: hidden;
@@ -57,9 +60,9 @@
       display: flex;
       align-items: center;
       justify-content: space-between;
-      background: rgba(13, 17, 23, 0.88);
-      backdrop-filter: blur(12px);
-      border-bottom: 1px solid var(--border-subtle);
+      background: rgba(255, 255, 255, 0.92);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
       z-index: 40;
     }
     .topbar-left, .topbar-right {
@@ -80,12 +83,12 @@
     .nav-link:hover {
       color: var(--text);
       border-color: var(--border);
-      background: var(--surface);
+      background: var(--surface-elev);
     }
     .btn {
       background: var(--surface);
       color: var(--text);
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-strong);
       border-radius: 8px;
       padding: 0.34rem 0.72rem;
       font-size: 0.82rem;
@@ -97,9 +100,9 @@
     .btn:hover:not(:disabled) {
       border-color: var(--accent);
       background: var(--accent-soft);
-      color: #ffffff;
+      color: var(--accent);
     }
-    .btn:disabled { opacity: 0.35; cursor: not-allowed; }
+    .btn:disabled { opacity: 0.38; cursor: not-allowed; }
     .counter {
       font-family: var(--mono);
       font-size: 0.8rem;
@@ -115,7 +118,7 @@
       left: 0;
       right: 0;
       height: 3px;
-      background: rgba(240, 246, 252, 0.06);
+      background: var(--border);
       z-index: 50;
     }
     .progress-fill {
@@ -168,19 +171,19 @@
     }
     h1.cover-title {
       font-size: clamp(2.25rem, 4.8vw, 3.75rem);
-      line-height: 1.08;
-      letter-spacing: -0.03em;
+      line-height: 1.1;
+      letter-spacing: -0.035em;
       margin: 0 0 0.75rem;
-      background: linear-gradient(135deg, #ffffff 0%, #c9e1ff 58%, #7ee787 100%);
+      background: linear-gradient(135deg, #0f172a 0%, #1d4ed8 60%, #047857 100%);
       -webkit-background-clip: text;
       -webkit-text-fill-color: transparent;
     }
     h2.slide-title {
       font-size: clamp(1.42rem, 2.5vw, 2.02rem);
-      line-height: 1.2;
+      line-height: 1.22;
       letter-spacing: -0.025em;
-      margin: 0 0 0.5rem;
-      color: #f0f6fc;
+      margin: 0 0 0.55rem;
+      color: var(--text);
     }
     .subtitle {
       font-size: clamp(1.02rem, 1.65vw, 1.26rem);
@@ -189,7 +192,7 @@
       line-height: 1.55;
     }
     .lead {
-      font-size: 0.94rem;
+      font-size: 0.95rem;
       color: var(--muted);
       margin: 0 0 1.1rem;
       line-height: 1.6;
@@ -215,13 +218,13 @@
       .grid-2, .grid-3, .grid-4 { grid-template-columns: 1fr; }
     }
 
-    /* Unified GitHub Dark card surfaces with restrained semantic accents */
+    /* Clean Light Editorial cards with subtle elevation & semantic top bars */
     .card {
       background: var(--surface);
       border: 1px solid var(--border);
       border-radius: var(--radius);
       padding: 1.05rem 1.2rem;
-      box-shadow: 0 8px 24px rgba(1, 4, 9, 0.28);
+      box-shadow: 0 4px 16px rgba(15, 23, 42, 0.04);
     }
     .card.accent { border-top: 2px solid var(--accent); }
     .card.green  { border-top: 2px solid var(--green); }
@@ -232,15 +235,15 @@
       font-size: 0.92rem;
       font-weight: 600;
       margin: 0 0 0.5rem;
-      color: #f0f6fc;
+      color: var(--text);
       display: flex;
       align-items: center;
       gap: 0.5rem;
     }
     .card p, .card li {
       font-size: 0.85rem;
-      color: var(--muted);
-      line-height: 1.58;
+      color: var(--text-body);
+      line-height: 1.6;
       margin: 0.28rem 0;
     }
     .card strong { color: var(--text); }
@@ -269,49 +272,50 @@
       font-weight: 600;
       padding: 0.14rem 0.52rem;
       border-radius: 999px;
-      border: 1px solid var(--border);
-      background: rgba(240, 246, 252, 0.05);
-      color: var(--text);
+      border: 1px solid var(--border-strong);
+      background: var(--surface-elev);
+      color: var(--text-body);
     }
-    .tag.green  { background: var(--green-soft);  color: #7ee787; border-color: rgba(63, 185, 80, 0.35); }
-    .tag.red    { background: var(--red-soft);    color: #ffa198; border-color: rgba(248, 81, 73, 0.35); }
-    .tag.accent { background: var(--accent-soft); color: #79c0ff; border-color: rgba(88, 166, 255, 0.35); }
-    .tag.amber  { background: var(--amber-soft);  color: #e3b341; border-color: rgba(210, 153, 34, 0.35); }
+    .tag.green  { background: var(--green-soft);  color: #15803d; border-color: rgba(22, 163, 74, 0.28); }
+    .tag.red    { background: var(--red-soft);    color: #b91c1c; border-color: rgba(220, 38, 38, 0.28); }
+    .tag.accent { background: var(--accent-soft); color: #1d4ed8; border-color: rgba(37, 99, 235, 0.28); }
+    .tag.amber  { background: var(--amber-soft);  color: #b45309; border-color: rgba(217, 119, 6, 0.28); }
 
+    /* Signature Chirping Astro warm amber inline code */
     code {
       font-family: var(--mono);
       font-size: 0.84em;
-      color: #79c0ff;
-      background: rgba(110, 118, 129, 0.18);
+      color: var(--inline-code);
+      background: var(--inline-code-bg);
       padding: 0.1em 0.34em;
       border-radius: 5px;
     }
 
-    /* GitHub Dark code blocks */
+    /* GitHub Light code blocks */
     pre {
       margin: 0.5rem 0 0;
       padding: 0.82rem 0.96rem;
       border-radius: 8px;
       background: var(--code-bg);
-      border: 1px solid var(--border);
+      border: 1px solid var(--border-strong);
       overflow-x: auto;
       font-family: var(--mono);
       font-size: 0.76rem;
-      line-height: 1.52;
-      color: #c9d1d9;
+      line-height: 1.54;
+      color: #24292f;
     }
     .diff-bad  { border-top: 2px solid var(--red); }
     .diff-good { border-top: 2px solid var(--green); }
 
-    /* GitHub Dark syntax token colors */
-    .tok-cm  { color: #8b949e; font-style: italic; }
-    .tok-pp  { color: #ff7b72; font-weight: 500; }
-    .tok-kw  { color: #ff7b72; }
-    .tok-ty  { color: #ffa657; }
-    .tok-fn  { color: #d2a8ff; }
-    .tok-mc  { color: #79c0ff; }
-    .tok-str { color: #a5d6ff; }
-    .tok-num { color: #79c0ff; }
+    /* GitHub Light syntax token colors */
+    .tok-cm  { color: #6e7781; font-style: italic; }
+    .tok-pp  { color: #cf222e; font-weight: 500; }
+    .tok-kw  { color: #cf222e; }
+    .tok-ty  { color: #953800; }
+    .tok-fn  { color: #8250df; }
+    .tok-mc  { color: #0550ae; }
+    .tok-str { color: #0a3069; }
+    .tok-num { color: #0550ae; }
 
     /* Tables */
     table {
@@ -322,21 +326,22 @@
       border-radius: 10px;
       overflow: hidden;
       border: 1px solid var(--border);
+      box-shadow: 0 2px 10px rgba(15, 23, 42, 0.03);
     }
     th, td {
       padding: 0.5rem 0.68rem;
-      border-bottom: 1px solid var(--border-subtle);
+      border-bottom: 1px solid var(--border);
       text-align: left;
     }
     th {
       background: var(--surface-elev);
-      color: #f0f6fc;
+      color: var(--text);
       font-weight: 600;
     }
-    td { color: var(--muted); }
-    tbody tr:nth-child(even) td { background: rgba(240, 246, 252, 0.015); }
+    td { color: var(--text-body); }
+    tbody tr:nth-child(even) td { background: #f9fafb; }
     td.num, th.num { text-align: right; font-family: var(--mono); }
-    td.hi { color: #7ee787; font-weight: 600; font-family: var(--mono); }
+    td.hi { color: #15803d; font-weight: 600; font-family: var(--mono); }
     tr:last-child td { border-bottom: none; }
 
     /* Waterfall bars */
@@ -352,7 +357,7 @@
     .bar-label small { color: var(--muted); font-family: var(--mono); font-size: 0.73rem; display: block; margin-top: 2px; }
     .bar-track {
       height: 24px;
-      background: var(--code-bg);
+      background: var(--surface-elev);
       border-radius: 6px;
       overflow: hidden;
       border: 1px solid var(--border);
@@ -366,7 +371,7 @@
       font-family: var(--mono);
       font-size: 0.73rem;
       font-weight: 600;
-      color: #0d1117;
+      color: #ffffff;
     }
     .bar-stat {
       text-align: right;
@@ -383,7 +388,7 @@
     .overview {
       position: fixed;
       inset: 52px 0 0 0;
-      background: rgba(13, 17, 23, 0.96);
+      background: rgba(248, 250, 252, 0.96);
       backdrop-filter: blur(12px);
       z-index: 45;
       padding: 2rem;
@@ -855,33 +860,33 @@ const int64_t x_off = d0 * params.in_stride0
       <div class="card" style="padding: 1.15rem 1.35rem;">
         <div class="bar-row">
           <div class="bar-label">0. Base (pre-#609)<small>51c2527 · 1,196 LOC</small></div>
-          <div class="bar-track"><div class="bar-fill" style="width:100%; background:linear-gradient(90deg,#6e7681,#8b949e);">21.33 MiB</div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:100%; background:linear-gradient(90deg,#64748b,#94a3b8);">21.33 MiB</div></div>
           <div class="bar-stat">22,361,096 B</div>
         </div>
         <div class="bar-row">
           <div class="bar-label">1. #609 Dtype/Vec Dispatch<small>05241ce · 16 → 7 dtype pairs</small></div>
-          <div class="bar-track"><div class="bar-fill" style="width:44.1%; background:linear-gradient(90deg,#388bfd,#58a6ff);">9.41 MiB</div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:44.1%; background:linear-gradient(90deg,#2563eb,#3b82f6);">9.41 MiB</div></div>
           <div class="bar-stat">9,870,128 B <span style="color:var(--green);">(-55.9%)</span></div>
         </div>
         <div class="bar-row">
           <div class="bar-label">2–3. #615 &amp; #634 Infra<small>8e6995b · VecUtils / Device.h</small></div>
-          <div class="bar-track"><div class="bar-fill" style="width:44.1%; background:linear-gradient(90deg,#388bfd,#58a6ff);">9.41 MiB</div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:44.1%; background:linear-gradient(90deg,#2563eb,#3b82f6);">9.41 MiB</div></div>
           <div class="bar-stat">9,867,608 B <span style="color:var(--muted);">(~0%)</span></div>
         </div>
         <div class="bar-row">
           <div class="bar-label">4. #652 Aligned Vec Dispatch<small>c3ac38e · if constexpr pruning</small></div>
-          <div class="bar-track"><div class="bar-fill" style="width:36.3%; background:linear-gradient(90deg,#58a6ff,#79c0ff);">7.75 MiB</div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:36.3%; background:linear-gradient(90deg,#0284c7,#38bdf8);">7.75 MiB</div></div>
           <div class="bar-stat">8,126,448 B <span style="color:var(--green);">(-17.6%)</span></div>
         </div>
         <div class="bar-row">
           <div class="bar-label">5. unify-norm v1<small>93d2739 · 4-in-1 + ITERS {1,2,4,8}</small></div>
-          <div class="bar-track"><div class="bar-fill" style="width:7.3%; min-width:54px; background:linear-gradient(90deg,#3fb950,#56d364);">1.56M</div></div>
+          <div class="bar-track"><div class="bar-fill" style="width:7.3%; min-width:56px; background:linear-gradient(90deg,#16a34a,#22c55e);">1.56M</div></div>
           <div class="bar-stat">1,638,680 B <span style="color:var(--green);">(-83.4%)</span></div>
         </div>
         <div class="bar-row">
           <div class="bar-label">6. unify-norm v2<small>d935c3b · drop ITERS=2 · 516 LOC</small></div>
-          <div class="bar-track"><div class="bar-fill" style="width:6.0%; min-width:54px; background:linear-gradient(90deg,#2ea043,#7ee787);">1.29M</div></div>
-          <div class="bar-stat"><strong>1,350,224 B</strong> <span style="color:var(--green);">(-94.0%)</span></div>
+          <div class="bar-track"><div class="bar-fill" style="width:6.0%; min-width:56px; background:linear-gradient(90deg,#15803d,#16a34a);">1.29M</div></div>
+          <div class="bar-stat"><strong style="color:var(--text);">1,350,224 B</strong> <span style="color:var(--green);">(-94.0%)</span></div>
         </div>
       </div>
       <p class="lead" style="margin-top:0.85rem;"><code>.text</code> shrank from <code>13.15 MB</code> to <code>839 KB</code> (15.7&times;); Activation binaries also dropped from 4 files (<code>804 KB</code>) to 1 file (<code>554 KB</code>, -31.1%).</p>
