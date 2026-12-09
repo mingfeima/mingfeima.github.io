@@ -4,6 +4,14 @@ title: Optimizing GDN Chunk Prefill on Intel AMX CPU
 permalink: /posts/cpu-gdn-chunk-kernel.html
 description: Loop fusion, VNNI packing, and AMX brgemm for GDN chunk prefill in SGLang
 eyebrow: Systems · CPU Kernels
+category: CPU Kernels
+tags:
+  - cpu
+  - amx
+  - sglang
+  - gdn
+  - fla
+  - avx512
 date: 2026-06-22
 meta: SGLang · FLA · AMX BF16
 tagline: >-

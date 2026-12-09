@@ -4,6 +4,14 @@ title: Learning to Subtract in the Era of Vibe Coding
 permalink: /posts/sgl-xpu-kernel-refactor.html
 description: "SGL XPU Kernel Refactor: simplifying dtype/vec dispatch, unifying Activation and RMSNorm kernels, shrinking AOT .so size by 16.6x, and eliminating GPU integer division on Intel Xe2"
 eyebrow: Systems · XPU Kernels · Engineering Craft
+category: XPU Kernels
+tags:
+  - sycl
+  - xpu
+  - xe2
+  - sglang
+  - rmsnorm
+  - refactor
 date: 2026-12-09
 meta: sgl-kernel-xpu · SYCL · Intel Xe2 (Arc Pro B60)
 tagline: >-
