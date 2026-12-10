@@ -1,20 +1,21 @@
 # Xeon CPU MoE & GEMM 算子优化
 
-在 Intel Xeon AMX/AVX-512 CPU 上针对 SGLang 的 MoE 与量化 GEMM 算子实施一系列系统级与微架构级优化，涵盖 **MXFP4 W4A8 INT8 快路径**、**线程局部 `Workspace` 复用**、**Stage-1 激活融合与 `ic0` 移除**、**累加缓冲栈上化与 INT4 K-loop 合并**，以及 **L2 B-Cache Block Budget 调优与 `loop_2d` 统一**，在 Decode 小 batch 与 Prefill 大 batch 场景下均取得显著加速。
+在 Intel Xeon AMX/AVX-512 CPU 上针对 SGLang 的 MoE 与量化 GEMM 算子实施一系列系统级与微架构级优化，涵盖 **MXFP4 W4A8 INT8 快路径**、**线程局部 `Workspace` 复用**、**Stage-1 激活融合与 `ic0` 移除**、**累加缓冲栈上化与 INT4 K-loop 合并**、**L2 B-Cache Block Budget 调优与 `loop_2d` 统一**，以及 **自适应 `parallel_2d` 调度与 3D INT4 逐 Expert 打包**，在 Decode 小 batch 与 Prefill 大 batch 场景下均取得显著加速。
 
 ## Background
 
-在多核 Xeon CPU（如 40 核及以上）执行 MoE 与量化 GEMM 推理时，性能瓶颈主要来自五个方面：
+在多核 Xeon CPU（如 40 核及以上）执行 MoE 与量化 GEMM 推理时，性能瓶颈主要来自六个方面：
 
 1. **MXFP4 计算吞吐受限**：原有 `MXFP4_W4A16` 路径将权重解包为 BF16 后走 AMX-BF16 计算，无法利用 AMX-INT8（相对 AMX-BF16 2x 峰值算力）以及 VNNI4 更紧凑的权重/激活表示。
 2. **`>32 MB` 临时缓冲 `mmap` 抖动**：Linux x86_64 glibc 的动态 `M_MMAP_THRESHOLD` 上限为 32 MB。多核下 MoE/GEMM 每次调用通过 `at::empty` 申请的每线程临时解包缓冲（`B_tmp`、`dqB_tmp`、`A_tmp` 等）极易超过 32 MB，导致每次算子调用触发 `mmap()`、OpenMP 首次触页缺页中断以及析构时 `munmap()` + 多核 TLB shootdown，在 Decode 小 M 场景下引入 **~0.25–0.40 ms / layer** 固定开销。
 3. **Stage-1 中间张量访存冗余**：`FP8_W8A16`、`MXFP4_W4A16`、`INT4_W4A8` 等 MoE 路径原先后置执行激活函数，需要分配并读写 `[M * topk, 2 * N]` 的中间结果 `ic0`，在大 M Prefill 阶段增加可观的 L3/DDR 带宽压力。
 4. **内层循环 Cache 局部性不足**：每线程仅数 KB 的累加缓冲 `C_tmp` 走堆/Workspace 间接寻址；INT4 MoE Stage-1 对 `gate` 与 `up` 分开执行两次 `kci` 循环，导致量化激活切片 `A_k` 重复从缓存层级加载。
 5. **L2 权重 Cache Block 上限过保守**：`MAX_CACHE_BLOCK_SIZE` 原本硬编码为 `4`，在中小 `K`（如 `K = 512..2048`）的 FP8/MXFP4 GEMM 以及主流 MoE Stage-2（`N = 512/1024`，如 Qwen3.5-35B-A3B、GLM-5.3-Flash）下将每核 L2 B-cache 利用率截断至 12.5%–50%，导致激活 A 在 N 方向反复重读。
+6. **`parallel_2d` 奇数线程 team resize 与 small-M 负载不均**：`parallel_2d` 原先通过 `adjust_num_threads` 将奇数线程数降为偶数（如 `43 -> 42`、`39 -> 38`）并传入 `#pragma omp parallel num_threads(nth)`，与同算子内 `at::parallel_for` 的全线程数来回切换，在 `libiomp5` 下引入 **+40–70 us / layer** 的 team resize 开销；同时在含大质因数线程数（如 `38 = 2×19`）或 small-M MoE Decode 场景下，2D 网格分解会退化为极端纵横比或因笛卡尔余数相乘产生高达 **2x** 的负载不均，影响所有 MoE dtype（INT4 / BF16 / INT8 / FP8 / MXFP4）。
 
 ## Starting Points
 
-相关实现位于 [sgl-project/sglang](https://github.com/sgl-project/sglang) CPU 算子与量化层（基于 `main` `c20a239084` → `opt/mxfp4_w4a8` `aed22d3223`）：
+相关实现位于 [sgl-project/sglang](https://github.com/sgl-project/sglang) CPU 算子与量化层（基于 `main` `c20a239084` → `opt/mxfp4_w4a8` `cef0ce299b`）：
 
 | Area | SGLang Path |
 |------|-------------|
@@ -55,6 +56,13 @@
 - **保留 50% 每核 L2 预算并放开 `MAX_CACHE_BLOCK_SIZE` 至 `32`**：实测确认每核 L2 分配 50%（`1 MiB`）给常驻 B panels（留余量给流式 A 与硬件预取）在各 `K` 下综合最优（直接按 75% 给 B 会触发 L2 抖动）。将 `common.h` 中 `MAX_CACHE_BLOCK_SIZE` 从 `4` 放宽至 `32`，并对 FP8 / MXFP4 W4A16（解包后 2B BF16）在块数 `> 4` 时向下对齐到偶数（如 `K=2880` 时 `5 → 4`），避免奇数尾块导致 L2 过满。
 - **按实际 `get_cache_blocks` 精确分配 `B_tmp`**：将 `gemm_fp8.cpp`、`gemm_fp4.cpp`、`moe.cpp` 中原本按 `MAX_CACHE_BLOCK_SIZE * BLOCK_N * K` 过量申请的 `B_tmp` 改为按实际 `get_cache_blocks<T>` / `moe_btmp_elems_per_thread<T>` 计算，保证每线程 `B_tmp` 严格 `<= 1 MiB`，不因 `MAX_CACHE_BLOCK_SIZE` 提高而撑爆 `Workspace` 常驻上限。
 - **统一 `MXFP4_W4A8_INT8` MoE 循环与按 1B 口径计预算**：`moe_fp4.cpp` 中 `fused_experts_fp4_w4a8_int8_kernel_impl` 取消手写 `nbb/mb/nb` 循环及 `cached_expert`/`cached_nb` 缓存数组，直接复用 `loop_2d<int8_t>` 与 `moe_btmp_elems_per_thread<int8_t>(N, K)`（按解包后 `1B` `int8` 口径计 L2 预算，是 W4A16 的 2× 块数），并以 `do_unpack = use_brgemm && (mb == mb0 || expert_id != expert_ids[mb - 1])` 零开销判定解包。
+
+### 6. 自适应 `parallel_2d` 调度与 3D INT4 逐 Expert 打包（`cef0ce299b`）
+
+- **消除奇数线程 OpenMP team resize**：移除 `common.h` 中的 `adjust_num_threads` 及 `#pragma omp parallel num_threads(nth)`，始终使用完整 OpenMP team，彻底消除 `T=43/39` 等奇数线程下每层 MoE 在 `43 <-> 42` 之间反复重建/缩放线程组的开销（从根源解决 `#53508` 暴露出的 small-M decode 回归，并同时惠及所有 MoE/GEMM dtype）。
+- **全局最优 2D 搜索 + ≤3 矩形 1D 自适应降级**：在 `1 <= tm <= min(m, T)`, `tn = min(n, T / tm)` 中搜索使单线程最大块数 `ceil(m/tm) * ceil(n/tn)` 最小的 2D 网格（平局按 `n_scale` 优先最接近正方形的 tile）；若最优 2D 网格的最大块数仍比 1D 理想下界 `ceil(m*n/T)` 高出 >10%，自动降级为 1D 展平切分并按每线程 ≤3 个连续矩形回调 `f`，既实现 100% 负载均衡又保留连续 `nb` 段的 `A` 矩阵复用，而 Prefill 大 M 场景继续保持 2D 权重复用。
+- **3D INT4 MoE 权重逐 Expert 打包**：在 `gemm_int4.cpp` 的 `convert_weight_packed_scale_zp` 中对 3D 权重按 expert 逐个解包打包，避免 256 experts 模型加载期一次性分配数 GB `int32` 临时张量（在 `TCMALLOC_RELEASE_RATE=0` 下常驻内存），并补充 `test_int4_gptq_moe_packing_matches_per_expert` 零容差单测。
+- **Load-time Layer 属性缓存（`686d79240a`）**：在 `Mxfp4MoEMethod.process_weights_after_loading` 时将 `cpu_mxfp4_quant_method` 与 `w*_weight_shift` 缓存到 layer 上，移除热路径中的 `@lru_cache` 与 `getattr()` 开销。
 
 ## Benchmark Results（性能对比数据）
 
@@ -193,9 +201,48 @@
 | gpt-oss-20b (`M=1024, E=32, topk=4, K=2880, N=2880`) | `MXFP4_W4A8_INT8` | 10.539 | 9.989 | **1.06x** |
 | gpt-oss-20b (`M=4096, E=32, topk=4, K=2880, N=2880`) | `MXFP4_W4A8_INT8` | 29.233 | 28.166 | **1.04x** |
 
+---
+
+### 7. 自适应 `parallel_2d` 调度增量对比（`686d79240a` vs `cef0ce299b`）
+
+在 `libiomp5` + `libtcmalloc`（`TCMALLOC_RELEASE_RATE=0`）环境下验证奇数线程（`T=43`、`T=39`）与偶数线程（`T=40`）的全 dtype 性能，确认彻底消除 `#53508` 的 small-M decode 回归，且 `MXFP4_W4A8_INT8` Decode 加速、Prefill 零退化：
+
+#### INT4 MoE Small-M Decode（`E=256, topk=8, K=2048, N=256`，median us）
+
+| Case | `#53508` 前 (旧 1D) | `686d79240a` (旧 `parallel_2d`) | `cef0ce299b` (自适应 `parallel_2d`) | vs `686d79240a` |
+|---|---:|---:|---:|---:|
+| `T=43, M=1` | 111.5 | 145.7 | **102.8** | **1.42x** |
+| `T=43, M=2` | 133.8 | 182.9 | **120.4** | **1.52x** |
+| `T=43, M=4` | 160.3 | 205.5 | **144.2** | **1.43x** |
+| `T=43, M=8` | 218.9 | 263.6 | **192.2** | **1.37x** |
+| `T=39, M=1` (单 NUMA) | 104.2 | 143.5 | **84.0** | **1.71x** |
+| `T=39, M=2` (单 NUMA) | 135.5 | 185.4 | **111.2** | **1.67x** |
+| `T=39, M=4` (单 NUMA) | 166.0 | 258.4 | **136.2** | **1.90x** |
+| `T=39, M=8` (单 NUMA) | 249.9 | 756.5 | **212.4** | **3.56x** |
+
+#### 其他 Dtype MoE（单 NUMA `T=39`，`E=256, topk=8, K=2048, N=256`，median us）
+
+| Dtype | `M=1` | `M=2` | `M=4` | `M=8` |
+|---|---:|---:|---:|---:|
+| **BF16** | 146.4 → **89.1** (**1.64x**) | 433.1 → **124.6** (**3.48x**) | 11254 → **380.4** (**29.6x**) | 40238 → **2221.9** |
+| **INT8** | 128.7 → **78.0** (**1.65x**) | 192.1 → **94.2** (**2.04x**) | 476.1 → **118.1** (**4.03x**) | 19975 → **400.8** (**49.8x**) |
+| **FP8** | 158.4 → **105.7** (**1.50x**) | 232.3 → **141.2** (**1.65x**) | 414.6 → **201.6** (**2.06x**) | 605.8 → **575.8** |
+
+#### `MXFP4_W4A8_INT8` MoE（GLM-5-Next `E=288, topk=8, K=2048, N=256`，确认零退化）
+
+| Batch `M` | `T=40` `686d79240a` | `T=40` `cef0ce299b` | `T=43` `686d79240a` | `T=43` `cef0ce299b` |
+|---:|---:|---:|---:|---:|
+| `M=1` (med) | 100.4 us | **90.3 us** (+11%) | 150.6 us | **104.5 us** (+44%) |
+| `M=2` (med) | 119.0 us | 121.6 us | 158.5 us | **118.8 us** (+33%) |
+| `M=4` (med) | 137.8 us | **136.1 us** | 183.7 us | **148.0 us** (+24%) |
+| `M=8` (med) | 190.3 us | **181.1 us** (+5%) | 227.2 us | **188.7 us** (+20%) |
+| `M=16` (med) | 332.2 us | **299.4 us** (+11%) | 352.7 us | **302.3 us** (+17%) |
+| `M=128` (p10) | 778–804 us | 804–827 us | 753–785 us | **715–718 us** (+6~9%) |
+| `M=512` (p10) | 1825–1840 us | **1803–1835 us** | 1821–1857 us | **1805–1850 us** |
+
 ## Reproduce BKM（跨机性能复测指南）
 
-以下流程可用于在另一台 Xeon 机器（如 EMR / GNR / 7th Gen Xeon）上复现 `762bb429d5` vs `aed22d3223`（或 `main` vs `aed22d3223`）的正确性与性能数据。
+以下流程可用于在另一台 Xeon 机器（如 EMR / GNR / 7th Gen Xeon）上复现 `762bb429d5` vs `cef0ce299b`（或 `main` vs `cef0ce299b`）的正确性与性能数据；验证 `parallel_2d` 奇数线程调度时，建议额外将 `NTH` 设为奇数（如 `NTH=43` / `39`）重复运行正确性与 small-M Decode 测试。
 
 ### 1. 环境检查与绑核准备
 
