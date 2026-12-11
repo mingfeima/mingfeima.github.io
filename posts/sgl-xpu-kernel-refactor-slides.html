@@ -459,20 +459,20 @@
       <p class="subtitle">SGL XPU Kernel Refactor: From Dtype &amp; Vec Dispatch to Unified Activation &amp; RMSNorm</p>
       <div class="grid-4" style="margin-top: 1.4rem;">
         <div class="card accent">
-          <div class="kpi-value green">-94.0%</div>
-          <div class="kpi-label"><code>RMSNorm.so</code> Footprint<br>22.36 MB &rarr; 1.35 MB (16.6&times;)</div>
+          <div class="kpi-value green">-96.7%</div>
+          <div class="kpi-label"><code>RMSNorm.so</code> Footprint<br>22.36 MB &rarr; 739 KB (30.2&times;)</div>
         </div>
         <div class="card accent">
-          <div class="kpi-value accent">-56.9%</div>
-          <div class="kpi-label"><code>RMSNorm.cpp</code> LOC<br>1,196 &rarr; 516 lines</div>
+          <div class="kpi-value accent">-91.7%</div>
+          <div class="kpi-label"><code>RMSNorm</code> Device Kernels<br>947 &rarr; 79 (524 LOC, #657)</div>
         </div>
         <div class="card accent">
-          <div class="kpi-value green">1.59&times;</div>
-          <div class="kpi-label">Decode 2D <code>rmsnorm</code><br>Wall Time 7.03 &rarr; 4.43 &mu;s</div>
+          <div class="kpi-value green">7.69&times;</div>
+          <div class="kpi-label"><code>Activation.cpp</code> (#656)<br><code>gelu_and_mul</code> &amp; -40.6% stripped <code>.so</code></div>
         </div>
         <div class="card accent">
           <div class="kpi-value green">1.60&times;</div>
-          <div class="kpi-label">Strided 3D/4D Device Speedup<br><code>nd_range&lt;3&gt;</code>, Zero Int Div</div>
+          <div class="kpi-label">Strided 3D/4D &amp; Decode Norm<br><code>nd_range&lt;3&gt;</code>, Zero Int Div</div>
         </div>
       </div>
       <p class="hint">Keys: <code>&larr;</code> / <code>&rarr;</code> / <code>Space</code> to navigate · Press <code>G</code> for slide overview</p>
@@ -548,20 +548,20 @@
           <tr>
             <td><strong>Step 4</strong></td>
             <td><code>#652</code></td>
-            <td><code>DISPATCH_ALIGNED_VEC_SIZE(MAX_VEC, VEC)</code> with compile-time <code>if constexpr</code> pruning</td>
-            <td><span class="tag amber">Open PR</span></td>
+            <td><code>DISPATCH_ALIGNED_VEC_SIZE(MAX_VEC, VEC)</code> compile-time pruning; fixed FP32 <code>vec=8</code></td>
+            <td><span class="tag green">Merged</span></td>
           </tr>
           <tr>
             <td><strong>Step 5a</strong></td>
-            <td><code>refactor/unify-activation-kernels</code></td>
-            <td>Merged 4 Activation <code>.cpp/.so</code> files into <code>Activation.cpp</code> (819 &rarr; 454 lines)</td>
-            <td><span class="tag accent">Branch</span></td>
+            <td><code>#656</code> (<code>refactor/unify-activation-kernels</code>)</td>
+            <td>4 Activation files &rarr; <code>Activation.cpp</code> (-40.6% stripped <code>.so</code>, up to 7.7&times; speedup)</td>
+            <td><span class="tag amber">Open PR</span></td>
           </tr>
           <tr>
             <td><strong>Step 5b</strong></td>
-            <td><code>refactor/unify-norm</code></td>
-            <td>4-in-1 <code>RMSNormKernel</code> + runtime <code>weight_offset</code> + <code>ITERS</code> buckets + <code>nd_range&lt;3&gt;</code> zero div</td>
-            <td><span class="tag accent">Branch</span></td>
+            <td><code>#657</code> (<code>refactor/unify-norm</code>)</td>
+            <td>4-in-1 <code>RMSNormKernel</code> + <code>weight_offset</code> + <code>ITERS &isin; {1,4,0}</code> + <code>nd_range&lt;3&gt;</code> (-90.9% vs main)</td>
+            <td><span class="tag amber">Open PR</span></td>
           </tr>
         </tbody>
       </table>
@@ -653,7 +653,7 @@ const int vec_size = get_vec_size&lt;scalar_t&gt;({x, aux, weight});</pre>
   <!-- Slide 6: Vec Dispatch (#652) -->
   <section class="slide" data-title="b-2) Compile-Time Vec Width Pruning (#652)">
     <div class="slide-inner">
-      <div class="eyebrow">Part B-2 · #652 (Open) · 13 SYCL Kernels (+113 / -141)</div>
+      <div class="eyebrow">Part B-2 · #652 (Merged) · 13 SYCL Kernels (+113 / -141)</div>
       <h2 class="slide-title"><code>DISPATCH_ALIGNED_VEC_SIZE</code>: Prune Unreachable Widths at Compile Time</h2>
       <div class="grid-2">
         <div class="card diff-bad">
@@ -739,71 +739,62 @@ DISPATCH_ALIGNED_VEC_SIZE(max_vec_size&lt;T&gt;(), a.vec_size, ...);</pre>
   </section>
 
   <!-- Slide 8: Activation Refactor -->
-  <section class="slide" data-title="c-1) Unifying Activation Kernels">
+  <section class="slide" data-title="c-1) Unifying Activation Kernels (#656)">
     <div class="slide-inner">
-      <div class="eyebrow">Part C-1 · refactor/unify-activation-kernels</div>
-      <h2 class="slide-title">Activation: Merging 4 Standalone <code>.cpp / .so</code> Files into <code>Activation.cpp</code></h2>
+      <div class="eyebrow">Part C-1 · PR #656 (Open) · refactor/unify-activation-kernels</div>
+      <h2 class="slide-title">Activation: 4 <code>.so</code> Files &rarr; <code>Activation.cpp</code> (-40.6% Stripped Size, up to 7.7&times; Speedup)</h2>
       <div class="grid-2">
         <div class="card">
-          <div class="card-title">Before vs After Consolidation</div>
+          <div class="card-title">Binary Size &amp; Perf Gains vs <code>main</code> (<code>40b401b</code>)</div>
           <table>
             <thead>
-              <tr><th>Source File / Target</th><th class="num">LOC</th><th class="num">.so Size</th></tr>
+              <tr><th>Target / Benchmark</th><th class="num"><code>main</code> (4 targets)</th><th class="num"><code>#656</code> (<code>Activation</code>)</th></tr>
             </thead>
             <tbody>
-              <tr><td><code>TripleOps.cpp</code> (silu/gelu/gelu_tanh)</td><td class="num">303</td><td class="num">403,832 B</td></tr>
-              <tr><td><code>SiluAndMulClamp.cpp</code></td><td class="num">164</td><td class="num">152,920 B</td></tr>
-              <tr><td><code>SigmoidMul.cpp</code></td><td class="num">135</td><td class="num">130,256 B</td></tr>
-              <tr><td><code>SwigluAlphaLimit.cpp</code></td><td class="num">217</td><td class="num">116,632 B</td></tr>
-              <tr><td><strong>Before Total (4 <code>.so</code> files)</strong></td><td class="num"><strong>819</strong></td><td class="num"><strong>803,640 B</strong></td></tr>
-              <tr><td><strong><code>Activation.cpp</code> (1 <code>.so</code> file)</strong></td><td class="num" style="color:var(--green);"><strong>454 (-44.6%)</strong></td><td class="num hi">553,744 B (-31.1%)</td></tr>
+              <tr><td>Unstripped / Stripped <code>.so</code></td><td class="num">713 KB / 522 KB</td><td class="hi">451 KB (-36.8%) / 310 KB (-40.6%)</td></tr>
+              <tr><td><code>.tgtsym</code> device kernels</td><td class="num">46</td><td class="hi">39 (-15.2%)</td></tr>
+              <tr><td><code>gelu_and_mul</code> <code>4096&times;1024</code></td><td class="num">399.32 &mu;s</td><td class="hi">51.93 &mu;s (7.69&times;)</td></tr>
+              <tr><td><code>silu_and_mul</code> <code>1&times;14336</code> / <code>4096&times;1024</code></td><td class="num">6.98 / 91.88 &mu;s</td><td class="hi">4.69 (1.49&times;) / 50.57 &mu;s (1.82&times;)</td></tr>
+              <tr><td><code>silu_and_mul_clamp</code> (45 shapes)</td><td class="num">177.71 GB/s</td><td class="hi">290.07 GB/s (+63.2%)</td></tr>
+              <tr><td><code>swiglu_gpt_oss</code> 16B / 8B-aligned</td><td class="num">54.78 / 54.80 &mu;s</td><td class="hi">35.83 (1.53&times;) / 37.27 &mu;s (1.47&times;)</td></tr>
             </tbody>
           </table>
         </div>
         <div class="card diff-good">
-          <div class="card-title"><span class="tag green">Core Abstraction</span> <code>ActivationKind</code> + <code>ActivationOp&lt;Kind&gt;</code></div>
-<pre>enum class ActivationKind : int32_t {
-  kSilu, kGelu, kGeluTanh, kSiluClamp,
-  kSigmoidMul, kSwigluGptOss,
-};
-
-template &lt;typename scalar_t, ActivationKind Kind, int N&gt;
-struct ActivationAndMulKernel { ... };
-
-// All four *_and_mul* ops share one kernel &amp; launcher:
-void silu_and_mul(Tensor&amp; out, Tensor&amp; in) {
-  launch_activation_and_mul&lt;ActivationKind::kSilu&gt;(out, in);
-}
-void silu_and_mul_clamp(Tensor&amp; out, Tensor&amp; in, double lim) {
-  launch_activation_and_mul&lt;ActivationKind::kSiluClamp&gt;(out, in, ...);
-}</pre>
+          <div class="card-title"><span class="tag green">4 Key Wins</span> Unification + Clean Hardware Mapping</div>
+          <ul>
+            <li><strong>SYCL built-ins (<code>sycl::erf</code>)</strong>: replaced host-style <code>::erf</code> FP64 emulation in <code>gelu_and_mul</code> (<strong>2.23&times;–7.69&times;</strong>).</li>
+            <li><strong>2D multi-WG split &amp; <code>VEC=2</code> pruning</strong>: faster decode + full vector width on <code>dim=1024/4096</code> (<code>-8</code> kernels).</li>
+            <li><strong>Zero-div <code>nd_range&lt;3&gt;</code> &amp; runtime <code>round_sigmoid</code></strong>: eliminates <code>col / head_dim</code> div in <code>fused_sigmoid_mul</code>; aligns default to Triton (saves 6 kernels).</li>
+            <li><strong>Two 16B loads in <code>SwigluInterleavedKernel</code></strong>: drops 32B requirement so 16B/8B-aligned BF16 views vectorize (<strong>1.29&times;–1.53&times;</strong>).</li>
+          </ul>
         </div>
       </div>
     </div>
   </section>
 
   <!-- Slide 9: Norm Refactor -->
-  <section class="slide" data-title="c-2) 4-in-1 RMSNorm &amp; ITERS Bucketing">
+  <section class="slide" data-title="c-2) 4-in-1 RMSNorm &amp; ITERS Bucketing (#657)">
     <div class="slide-inner">
-      <div class="eyebrow">Part C-2 · refactor/unify-norm · 1,196 → 516 lines (-56.9%)</div>
-      <h2 class="slide-title">RMSNorm: 4-in-1 Kernel, Runtime <code>weight_offset</code>, and <code>ITERS</code> Buckets</h2>
+      <div class="eyebrow">Part C-2 · PR #657 (Open) · 1,196 → 524 lines · 947 → 79 kernels</div>
+      <h2 class="slide-title">RMSNorm: 4-in-1 Kernel, Runtime <code>weight_offset</code>, and <code>ITERS &isin; {1, 4, 0}</code></h2>
       <div class="grid-2">
         <div class="card">
-          <div class="card-title">Four Cuts That Shrank <code>.so</code> by 94%</div>
+          <div class="card-title">Five Cuts That Shrank <code>.so</code> by 96.7% (vs Pre-#609)</div>
           <ul>
-            <li><strong>4-in-1 Kernel</strong>: collapsed <code>RMSNormNoRstdForward</code>, <code>GemmaRMSNorm*</code>, and <code>AddNoRstdForward</code> mixins into one <code>RMSNormKernel&lt;scalar_t, weight_t, vec_size, ITERS, AddResidual, CacheInputs&gt;</code>.</li>
-            <li><strong>Runtime <code>weight_offset</code></strong>: passing <code>0.0f</code> vs <code>1.0f</code> as a scalar cuts Gemma AOT binaries in <strong>half</strong>.</li>
-            <li><strong>Tighter dtype set</strong>: switched main entries to <code>AT_DISPATCH_FLOATING_TYPES_V2</code> (dropping <code>fp64</code>), narrowing pairs from 7 to 5.</li>
-            <li><strong><code>ITERS</code> buckets 9 &rarr; 4</strong>: narrowed <code>{1..8} + uncached</code> to <code>{1, 4, 8} + uncached</code>; dropping <code>ITERS = 2</code> alone saved another <strong>17.6%</strong>.</li>
+            <li><strong>4-in-1 Kernel (no <code>CacheInputs</code> bool)</strong>: collapsed 4 hierarchies into <code>RMSNormKernel&lt;scalar_t, weight_t, vec_size, ITERS, AddResidual&gt;</code> with uncached as <code>ITERS == 0</code>.</li>
+            <li><strong>Runtime <code>weight_offset</code></strong>: <code>0.0f</code> vs <code>1.0f</code> scalar halves Gemma binaries.</li>
+            <li><strong>Tighter dtype/vec axes</strong>: <code>V2</code> drops <code>fp64</code>, prunes <code>VEC=2</code>, and caps mixed <code>float</code> weights at 16B (<code>std::min(max_vec&lt;in&gt;(), max_vec&lt;w&gt;())</code>).</li>
+            <li><strong><code>ITERS &isin; {1, 4, 0}</code></strong>: capping <code>kMaxNormCachedIters = 4</code> drops <code>ITERS = 2, 8</code>, cutting GRF spill &amp; <code>512/1024&times;8192</code> latency by <strong>5.3%–6.6%</strong>.</li>
+            <li><strong>Sync cleanup</strong>: cleared 4 <code>[OP-1]</code> <code>queue.wait()</code> blocks via <code>SGL_KERNEL_PERF_SCOPE</code>.</li>
           </ul>
         </div>
         <div class="card diff-good">
-          <div class="card-title"><span class="tag green">After</span> Unified <code>RMSNorm.cpp</code> Dispatch</div>
-<pre>#define DISPATCH_RMSNORM_ITERS(VEC)                   \
-  if (iters &lt;= 1)       SUBMIT_RMSNORM_CASE(VEC, 1, true);  \
-  else if (iters &lt;= 4)  SUBMIT_RMSNORM_CASE(VEC, 4, true);  \
-  else if (iters &lt;= 8)  SUBMIT_RMSNORM_CASE(VEC, 8, true);  \
-  else                  SUBMIT_RMSNORM_CASE(VEC, 1, false);
+          <div class="card-title"><span class="tag green">After</span> Unified <code>RMSNorm.cpp</code> Dispatch (79 Kernels)</div>
+<pre>#define DISPATCH_RMSNORM_ITERS(VEC)                  \
+  if (iters &lt;= 1)      SUBMIT_RMSNORM_CASE(VEC, 1);  \
+  else if (iters &lt;= 4) SUBMIT_RMSNORM_CASE(VEC, 4);  \
+  else                 SUBMIT_RMSNORM_CASE(VEC, 0);
 
 // All 4 public entries route to launch_norm&lt;Kind&gt;:
 void rmsnorm(...)                 { launch_norm&lt;NormKind::kRMSNorm&gt;(...); }
@@ -856,7 +847,7 @@ const int64_t x_off = d0 * params.in_stride0
   <section class="slide" data-title=".so Size Evolution Waterfall">
     <div class="slide-inner">
       <div class="eyebrow">Binary Footprint · libsgl-ops-sycl-RMSNorm.so (Release · Xe2 / BMG)</div>
-      <h2 class="slide-title"><code>.so</code> Footprint Across Stages: 22.36 MB &rarr; 1.35 MB (16.6&times; Smaller)</h2>
+      <h2 class="slide-title"><code>.so</code> Footprint Across Stages: 22.36 MB &rarr; 739 KB (30.2&times; Smaller)</h2>
       <div class="card" style="padding: 1.15rem 1.35rem;">
         <div class="bar-row">
           <div class="bar-label">0. Base (pre-#609)<small>51c2527 · 1,196 LOC</small></div>
@@ -874,22 +865,22 @@ const int64_t x_off = d0 * params.in_stride0
           <div class="bar-stat">9,867,608 B <span style="color:var(--muted);">(~0%)</span></div>
         </div>
         <div class="bar-row">
-          <div class="bar-label">4. #652 Aligned Vec Dispatch<small>c3ac38e · if constexpr pruning</small></div>
+          <div class="bar-label">4. #652 Aligned Vec Dispatch<small>c3ac38e · 947 kernels on main</small></div>
           <div class="bar-track"><div class="bar-fill" style="width:36.3%; background:linear-gradient(90deg,#0284c7,#38bdf8);">7.75 MiB</div></div>
           <div class="bar-stat">8,126,448 B <span style="color:var(--green);">(-17.6%)</span></div>
         </div>
         <div class="bar-row">
-          <div class="bar-label">5. unify-norm v1<small>93d2739 · 4-in-1 + ITERS {1,2,4,8}</small></div>
-          <div class="bar-track"><div class="bar-fill" style="width:7.3%; min-width:56px; background:linear-gradient(90deg,#16a34a,#22c55e);">1.56M</div></div>
-          <div class="bar-stat">1,638,680 B <span style="color:var(--green);">(-83.4%)</span></div>
+          <div class="bar-label">5. #657 draft (ITERS {1,4,8})<small>d935c3b · 4-in-1 + nd_range&lt;3&gt;</small></div>
+          <div class="bar-track"><div class="bar-fill" style="width:6.0%; min-width:56px; background:linear-gradient(90deg,#16a34a,#22c55e);">1.29M</div></div>
+          <div class="bar-stat">1,350,224 B <span style="color:var(--green);">(-83.4%)</span></div>
         </div>
         <div class="bar-row">
-          <div class="bar-label">6. unify-norm v2<small>d935c3b · drop ITERS=2 · 516 LOC</small></div>
-          <div class="bar-track"><div class="bar-fill" style="width:6.0%; min-width:56px; background:linear-gradient(90deg,#15803d,#16a34a);">1.29M</div></div>
-          <div class="bar-stat"><strong style="color:var(--text);">1,350,224 B</strong> <span style="color:var(--green);">(-94.0%)</span></div>
+          <div class="bar-label">6. #657 PR (ITERS {1,4,0}, 79 kernels)<small>91abbf8 · no VEC=2, 16B mixed cap</small></div>
+          <div class="bar-track"><div class="bar-fill" style="width:3.3%; min-width:56px; background:linear-gradient(90deg,#15803d,#16a34a);">722K</div></div>
+          <div class="bar-stat"><strong style="color:var(--text);">739,480 B</strong> <span style="color:var(--green);">(-96.7%)</span></div>
         </div>
       </div>
-      <p class="lead" style="margin-top:0.85rem;"><code>.text</code> shrank from <code>13.15 MB</code> to <code>839 KB</code> (15.7&times;); Activation binaries also dropped from 4 files (<code>804 KB</code>) to 1 file (<code>554 KB</code>, -31.1%).</p>
+      <p class="lead" style="margin-top:0.85rem;"><code>RMSNorm.so</code> stripped drops <code>5,160,744 B &rarr; 505,456 B</code> (<strong>-90.2%</strong>) and kernels <code>947 &rarr; 79</code> (<strong>-91.7%</strong>). <code>#656</code> shrinks Activation stripped <code>.so</code> from <code>522 KB &rarr; 310 KB</code> (<strong>-40.6%</strong>).</p>
     </div>
   </section>
 
@@ -923,12 +914,12 @@ const int64_t x_off = d0 * params.in_stride0
       </table>
       <div class="grid-2" style="margin-top:0.85rem;">
         <div class="card green">
-          <div class="card-title">Why Device Time Drops up to 1.60&times;</div>
-          <p>On narrow rows (<code>head_dim = 64 / 128</code>), the 4 emulated integer div/mod ops in <code>compute_row_offset</code> were a major share of runtime. Moving to <code>nd_range&lt;3&gt;</code> removes them completely.</p>
+          <div class="card-title">Zero Int Div + <code>#657</code> Final Gains vs <code>main</code> (<code>40b401b</code>)</div>
+          <p>Removing 4 div/mod ops speeds up strided 3D/4D device time by up to <strong>1.60&times;</strong>; capping <code>ITERS = 4</code> in <code>#657</code> also makes <code>fused_add_rmsnorm</code> faster on <code>1&times;2048</code> (<strong>-21.1%</strong>) &amp; <code>8192</code> prefill (<strong>-3.0%</strong>).</p>
         </div>
         <div class="card accent">
-          <div class="card-title">Why Decode <code>1&times;2048</code> Wall Time Is 1.59&times; Faster</div>
-          <p>Small batches are host-bound: unified <code>launch_norm</code> drops redundant <code>NormConfig</code> setup and <code>std::gcd</code>, shortening CPU dispatch latency.</p>
+          <div class="card-title">Decode Launch &amp; AOT vs JIT (<code>#657</code>)</div>
+          <p>Unified <code>launch_norm</code> speeds up <code>4x gemma_rmsnorm</code> by <strong>10.9%–15.1%</strong> and beats JIT <code>rmsnorm</code> by <strong>15%–49%</strong> at decode (<code>1&times;4096</code>–<code>1&times;12288</code>).</p>
         </div>
       </div>
     </div>
@@ -953,8 +944,8 @@ const int64_t x_off = d0 * params.in_stride0
           <p>Replaced cross-DSO-segfaulting <code>std::call_once</code> in <code>Device.h</code> with C++11 <code>static const</code>; cached FMHA's hot-path <code>std::getenv</code>.</p>
         </div>
         <div class="card accent">
-          <div class="card-title"><span class="tag accent">Bounds</span> <code>get_vec_size</code> &amp; Overlap</div>
-          <p>Fail-fast on invalid <code>vec_size</code> instead of silent scalar fallback; flattened <code>[H, 1]</code> params; added <code>assert_no_overlap</code> in RMSNorm.</p>
+          <div class="card-title"><span class="tag accent">Bounds &amp; Sync</span> <code>get_vec_size</code> &amp; <code>[OP-1]</code></div>
+          <p>Fail-fast on invalid <code>vec_size</code>; flattened <code>[H, 1]</code> params; <code>RMSNorm.cpp</code> cleared 4 <code>[OP-1]</code> <code>queue.wait()</code> blocks via <code>SGL_KERNEL_PERF_SCOPE</code> and capped mixed weights at 16B.</p>
         </div>
         <div class="card green">
           <div class="card-title"><span class="tag green">Dead Code</span> <code>per_token_quant_fp8</code></div>
@@ -976,11 +967,11 @@ const int64_t x_off = d0 * params.in_stride0
       <div class="grid-2">
         <div class="card accent">
           <div class="card-title">01 · Cut Orthogonal Axes First</div>
-          <p>Watch the Cartesian product <code>dtype &times; weight_dtype &times; vec_size &times; iters &times; variant</code>. Use a runtime scalar (<code>weight_offset</code>) instead of doubling AOT binaries.</p>
+          <p>Watch <code>dtype &times; weight_dtype &times; vec_size &times; iters &times; variant</code>. Use runtime scalars (<code>weight_offset</code>, <code>round_sigmoid</code>) instead of doubling AOT binaries.</p>
         </div>
         <div class="card accent">
           <div class="card-title">02 · Prune with <code>if constexpr</code>, Centralize Contracts</div>
-          <p><code>DISPATCH_ALIGNED_VEC_SIZE</code>, <code>VecUtils.h</code>, and <code>Device.h</code> keep alignment and device limits in one place — shrinking binaries and catching bugs like FP32 <code>vec=8</code>.</p>
+          <p><code>DISPATCH_ALIGNED_VEC_SIZE</code>, <code>VecUtils.h</code>, and <code>Device.h</code> catch silent bugs like FP32 <code>vec=8</code> or host <code>::erf</code> FP64 emulation along the way.</p>
         </div>
         <div class="card green">
           <div class="card-title">03 · Work With the Hardware, Not Around It</div>
@@ -988,7 +979,7 @@ const int64_t x_off = d0 * params.in_stride0
         </div>
         <div class="card green">
           <div class="card-title">04 · Measure Every Cut</div>
-          <p>Track LOC, <code>.so</code> footprint (<code>22.36 MB &rarr; 1.35 MB</code>), and both wall and device time on real hardware (Arc Pro B60).</p>
+          <p>Track LOC, <code>.so</code> footprint (<code>22.36 MB &rarr; 739 KB</code>, <code>947 &rarr; 79</code> kernels), and real-hardware latency on Arc Pro B60.</p>
         </div>
       </div>
       <div style="margin-top:1.25rem; display:flex; gap:0.75rem; flex-wrap:wrap;">
