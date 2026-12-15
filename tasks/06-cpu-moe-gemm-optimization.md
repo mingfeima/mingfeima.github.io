@@ -240,6 +240,50 @@
 | `M=128` (p10) | 778–804 us | 804–827 us | 753–785 us | **715–718 us** (+6~9%) |
 | `M=512` (p10) | 1825–1840 us | **1803–1835 us** | 1821–1857 us | **1805–1850 us** |
 
+---
+
+### 8. MXFP4 `W4A8_INT8` 精度修复（`K_BLOCK = 512` 非对称量化）与 Prefill 性能权衡（`0118257cac`）
+
+#### 为什么为了精度牺牲了一部分 Prefill 性能
+
+1. **问题现象与根因**：
+   - 在 Xeon CI `test/registered/radix_cache/test_swa_radix_cache_kl.py`（`openai/gpt-oss-20b`，阈值 `avg_kl_div < 0.02`）上，原 **per-row 对称 INT8** 激活量化虽然算子本身严格 batch-invariant（`M=1` vs `M=4096` `max_diff = 0.0`），但 `prefill_cache_hit` 稳定失败（`avg_kl_div = 0.02189` vs `W4A16` 基线 `0.01283`）。
+   - 即使改为 **per-row 非对称 `uint8`**，KL 仍为 `0.02182`（FAIL）。原因在于 MoE Stage 2 的 SwiGLU 输出（`silu(x) * y`）在正负两侧均重尾且存在 outlier 通道，整行 `K=2880` 共用单一 scale 时，上游 BF16 linear / SWA attention 引入的 `~1e-6` 微小扰动在单层被放大 **3.9x–5.8x**，经 24 层与离散 top-4 路由级联后推高 KL。
+2. **`K_BLOCK` 消融实测（SPR 120 核 KL / 40 核性能）**：
+
+| 方案 | `prefill_cache_hit` `avg_kl_div`（`< 0.02`） | 最大单条 KL | GEMM `M=512 (2880×2880)` | GEMM `M=512 (4096×4096)` | MoE `M=512` | MoE `M=1024` | 结论 |
+|---|---:|---:|---:|---:|---:|---:|---|
+| `W4A16` 基线 | `0.01283` | `0.0744` | `0.573 ms` | `1.135 ms` | `10.73 ms` | `16.68 ms` | 基线 |
+| `per-row` 对称 | `0.02189` | `0.1555` | — | — | — | — | FAIL |
+| `per-row` 非对称 | `0.02182` | `0.1211` | `0.432 ms` | `0.706 ms` | `6.67 ms` | `9.16 ms` | FAIL |
+| 非对称 `K_BLOCK=1024` | `0.02235` | `0.1052` | `0.521 ms` | `0.828 ms` | `7.84 ms` | `11.62 ms` | FAIL |
+| 非对称 `K_BLOCK=768` | `0.01868` | `0.1164` | `0.587 ms` | `0.995 ms` | `7.85 ms` | `11.98 ms` | 擦边 PASS，GEMM 慢于 `512` |
+| **非对称 `K_BLOCK=512`（采用）** | **`0.01391`** | **`0.0630`** | **`0.489 ms` (`1.17x`)** | **`0.815 ms` (`1.39x`)** | **`8.07 ms` (`1.33x`)** | **`12.46 ms` (`1.34x`)** | **最优（KL 对齐 W4A16 + 2 的幂无尾块）** |
+| 非对称 `K_BLOCK=256` | `0.01757` | `0.1060` | `0.709 ms` | `1.106 ms` | `9.32 ms` | `14.71 ms` | Prefill 损失过大 |
+
+3. **性能损失的原因定位**：
+   - **Decode（`M <= 4`, `small_m` 路径）无损失**：`vf_acc` 浮点累加器常驻 ZMM 寄存器（无额外访存），且顺手去除了 `mxfp4_w4a8_scaled_mm_cpu` 在 `use_brgemm == false` 时的无效 `Btmp` 预留，Decode 反而持平或略快（GEMM `M=1/4` **2.49x–3.22x**，MoE `M=1/4` **2.18x–2.38x**）。
+   - **Prefill（`M >= 512`, `brgemm` 路径）相对 per-row 变慢约 `+13%–36%`**（但仍快于 `W4A16` **1.17x–1.39x**）：每个 `(mb, nb)` tile 从 1 次 `at::native::cpublas::brgemm` 变为 `KB` 次调用（`K=2880` 6 次、`K=4096` 8 次），引入 `KB` 次 `cpublas` 内核查表分派、`Ctmp` `tilestore` 与 AVX-512 `Cacc[32, 32]` 读写累加；当 `K % 512 != 0`（如 `2880 = 5×512 + 320`）时，尾块还会触发 `kb_size` 切换（约额外 +3%）。
+
+#### 后续把 Prefill 性能拿回来的可能方案
+
+按改动代价与预期收益由低到高梳理：
+
+1. **Stage-1 / Stage-2 差异化分块（仅 Stage 2 分块，Stage 1 保持 per-row）**
+   - Stage 1（`gate + up`）占 MoE 约 **2/3 FLOPs**，且输入经过 RMSNorm 分布相对温和；强非对称重尾主要出现在 Stage 2 的 SwiGLU 输出 `ic1`。
+   - 若仅对 Stage 2 做 `K_BLOCK = 512`、Stage 1 回归 per-row（1 次 `brgemm`），理论上可直接拿回 **~2/3 的 MoE Prefill 折损**（需在 `test_swa_radix_cache_kl.py` 上验证 KL 仍稳定 `< 0.02`）。
+2. **自定义 AMX `tdpbusd` 微内核（或外提 `kb` 循环）消除 `cpublas::brgemm` 多次分派与 `Ctmp` 往返**
+   - 当前逐 `kb` 调用 `at::native::cpublas::brgemm` 每次都经过分派查表并把 32×32 `int32` `tilestore` 到 `Ctmp` 再用 AVX-512 读回累加到 `Cacc`。
+   - 在自定义 AMX 微内核中，每执行 8 个 AMX K-tile（`512`）直接在单次调用内完成 `tilestore` → 寄存器内 `As * (vc32 - Azp * Bcomp)` → FP32 累加，彻底消除 `KB` 次 `brgemm` 分派开销与跨调用 tile 重配置。
+3. **非 2 的幂 `K` 的均匀切分（消除尾块 `kb_size` 切换）**
+   - 对 `K = 2880` 等非 512 整除的维度，若允许按最接近 `512` 且整除 `K` 的 64 倍数切分（如 `2880 = 5 × 576`），所有 K-block 尺寸完全一致，可避免每 tile 在 `512` 与 `320` 之间切换 `brgemm` kernel / `ldtilecfg`。
+4. **Outlier 通道分离（Mixed-Precision Outlier Split）或离线 SmoothQuant / 块级旋转**
+   - 每行仅将极少数（如 top 1–4 个）outlier 通道单独走 FP32/BF16 乘加，其余 `K - 4` 通道回归单次 per-row `brgemm`（额外 FLOPs < 1%），可同时拿回全部 Prefill 性能并维持低 KL；或在权重加载期做平滑缩放 / Hadamard 旋转压缩激活动态范围。
+5. **正交的带宽与解包优化（整体对冲 Prefill 开销）**
+   - **消除 MoE Stage 1→2 的 `ic1` BF16 往返**：在 `apply_moe_activation_tile` 中直接融合统计行级 min/max 或输出 `uint8`，省去一整遍 `[M * topk, N]` 的 BF16 写回、重读与二次舍入。
+   - **Prefill 跨线程共享解包后的 INT8 `Btmp`**：`parallel_2d` 按 M 切分时，多线程共享同一 `(expert, nb)` 的解包缓冲，避免重复执行 `unpack_mxfp4_to_int8`。
+   - **`group_shifts` 2-bit 紧凑打包**：4 组压 1 字节（相对当前 1 字节/组缩减 4×），进一步减少 Decode 权重访存带宽约 6.25%。
+
 ## Reproduce BKM（跨机性能复测指南）
 
 以下流程可用于在另一台 Xeon 机器（如 EMR / GNR / 7th Gen Xeon）上复现 `762bb429d5` vs `cef0ce299b`（或 `main` vs `cef0ce299b`）的正确性与性能数据；验证 `parallel_2d` 奇数线程调度时，建议额外将 `NTH` 设为奇数（如 `NTH=43` / `39`）重复运行正确性与 small-M Decode 测试。
@@ -408,4 +452,4 @@ EOF
 - **Decode 小 M（`M <= 64`）**：`Workspace` 复用彻底消除了 40 核下超过 32 MB 的高频 `mmap`/`munmap` 与缺页开销，各量化 MoE 与 GEMM 算子普遍提速 **1.5x–3.5x**（如 INT4 MoE `M=1` **3.50x**、FP8 MoE `M=1` **2.51x**、MXFP4 W4A16 MoE `M=1` **2.32x**、INT4 GEMM `M=64` **3.14x**）。
 - **Prefill 大 M（`M >= 256`）**：Stage-1 激活融合、移除 `ic0`、`C_tmp` 栈上化与 INT4 `kci` 循环合并带来稳定带宽与算子收益，W4A16 / FP8 / INT4 / INT8 / BF16 MoE 均获得 **1.09x–1.20x** 加速。
 - **L2 B-Cache Block Budget 调优**：将 `MAX_CACHE_BLOCK_SIZE` 放宽至 `32`（配合 FP8/W4A16 偶数对齐、按实际 `get_cache_blocks` 分配 `B_tmp`、`MXFP4_W4A8` 统一走 `loop_2d<int8_t>`），在不增加每线程 L2/Workspace 占用上限的前提下，使中小 `K` FP8/MXFP4 GEMM 进一步提速 **1.12x–1.79x**，主流 MoE（Qwen3.5 / GLM-5.3）Prefill 进一步提速 **1.20x–1.28x**。
-- **MXFP4 `W4A8_INT8` 快路径**：结合 AMX-INT8 算力优势与上述公共优化，在 `gpt-oss-20b` Layer 20 MoE 上相对 `main` W4A16 实现全 batch **1.61x–4.79x** 提速，在 `4096×4096` GEMM 上实现 **1.98x–4.18x** 提速。
+- **MXFP4 `W4A8_INT8` 快路径与精度权衡**：结合 AMX-INT8 算力优势与上述公共优化，采用 `K_BLOCK = 512` 分组非对称 `uint8` 激活量化后，在 `openai/gpt-oss-20b` 上将 `test_swa_radix_cache_kl.py` 的 `prefill_cache_hit` KL 从 `0.02189`（FAIL）降至 **`0.01391`**（对齐 `W4A16` 的 `0.01283`）；40 核下 Decode 保持 **2.18x–3.22x** 加速，Prefill 因 `KB` 次 `brgemm` 调用相对 per-row 有 `+13%–36%` 折损，但仍快于 `W4A16` **1.17x–1.39x**，后续可通过 Stage 2 单侧分块、自定义 AMX 微内核或 outlier 分离拿回这部分 Prefill 性能。
