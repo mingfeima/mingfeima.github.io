@@ -75,6 +75,20 @@
   - 将 `tinygemm_kernel_int4_w4a8_small_m` 扩展至单遍 `ROWS = 5..8`（`ROWS <= 4` 保持 `vf_acc` 驻留 ZMM 寄存器，`ROWS > 4` 将 `Ctmp` 放栈上），并将 MoE 的 AMX 切换阈值提高至 `M > 8`（Dense 保持 `M > 4`），避免中等 batch MoE 中大量 `m_size = 5..8` 且无 `Btmp` 复用的单 block 专家付出解包写回再读出的额外开销。
   - 实测验证了 MoE Stage 1→2 融合激活与量化方案：在 `E=128, topk=8, N=512`（`KB2=1`）下将 Stage-1 并行度限制为 `(MB, KB2)` 会导致 40 核负载不均（`M=64` 反而退化 -12%），已按实测结果舍弃。
 
+### 8. 回归排查与修复（Workspace 大 M 回退、`parallel_2d` 解包复用与 Small-M 量化开销）（`1096c568f2`）
+
+针对端到端验证（Qwen3.6 INT4 14K/16K token TTFT 慢 4x、Qwen3.8 INT4 `bs=3` TPOT +12–22%）与全 dtype 基准审计暴露出的三类回归逐一修复：
+
+- **`cpu::Workspace` 常驻上限提至 1 GB + 超限回退改走进程堆**：
+  - **根因**：原 `kMaxCachedWorkspaceBytes = 256 MB` 且 `allocate_fallback()` 调用 `mmap + madvise(MADV_HUGEPAGE) + munmap`。在 Qwen3.6 14336/16384 token Prefill（MoE 临时缓冲 ~560 MB）下，单次 prefill 40+ 层 MoE 每层都触发超限回退，绕过 `tcmalloc` 并在碎片化 NUMA 节点上踩中内核同步 THP 内存规整（direct compaction），将 `fused_experts_cpu` 拖慢 4x（91% 时间堵在 OpenMP barrier）。
+  - **修复**：将 `kMaxCachedWorkspaceBytes` 提升至 `1024 MB`（覆盖 16K–32K token MoE 复用），同时将 `allocate_fallback()` 改为 `posix_memalign` / `std::free`（与 `at::empty` 一致，超限时无缝走 `tcmalloc`/`jemalloc` page heap，零 THP 规整与 TLB shootdown）。
+- **`parallel_2d` 引入对称 `(m_scale, n_scale)` 代价模型，修复 FP8/MXFP4/INT4 中等 M（`M=256`）退化**：
+  - **根因**：原 `parallel_2d` 仅最小化 `ceil(m/tm) * ceil(n/tn)`，在 `M=256 (MB=8), N=4096 (NB=128), T=40` 下选 `tm=4, tn=10`（每线程解包 `nb_t = 13` 块）而非 `tm=2, tn=20`（`nb_t = 7` 块），使 FP8 GEMM 解包量暴增 +86%，导致 `M=256` 退化 -18%~-22%。
+  - **修复**：将签名统一为 `parallel_2d(m, n, f, m_scale = 0, n_scale = 0)`，最小化 `mb_t * nb_t + m_scale * mb_t + n_scale * nb_t`（并在 `n_scale > m_scale` 时禁止会破坏 B 复用的 `use_flat_1d`）。默认 `(0, 0)` 保持 BF16/INT8/MoE 零回归；需运行时解包 B 的 Dense GEMM 在 `use_brgemm` 时传 `n_scale = 2`（FP8 / MXFP4-W4A16）或 `1`（MXFP4-W4A8 / INT4）。
+- **Small-M 激活量化串行阈值（`kActQuantParallelThreshold = 65536`）与 INT4 `small_m` 循环展开**：
+  - **根因**：Qwen3.8 `bs=3`（3×5120 = 15360 elems）激活量化原仅对 `M == 1` 串行，`M = 2..4` 会发起多余的 40+ 核 `at::parallel_for` barrier；同时 INT4 `small_m` 内层预取距离偏短（512B）。
+  - **修复**：在 `gemm.h` 定义 `kActQuantParallelThreshold = 65536`，于 `gemm_int4.cpp` / `gemm_fp4.cpp` / `moe_int4.cpp` / `moe_fp4.cpp` 通过 `at::parallel_for(0, M, div_up<int64_t>(kActQuantParallelThreshold, K), ...)` 在 `M * K <= 65536` 时强制串行；`tinygemm_kernel_int4_w4a8_small_m` 对 `ROWS <= 4` 做 2x 展开（`ROWS > 4` 保持不展开以避免寄存器溢出）并将预取距离扩大至 `2048B`，保持 `atol=0` 严格 batch-invariance。
+
 ## Benchmark Results（性能对比数据）
 
 ### 测试环境与配置
@@ -350,6 +364,35 @@
 | `64` | 1024 | 5.816 | 4.985 | **4.269** | **1.17x** | **1.36x** |
 | `128` | 64 | 0.943 | 0.918 | **0.707** | **1.30x** | **1.33x** |
 | `128` | 1024 | 5.776 | 5.884 | **4.321** | **1.36x** | **1.34x** |
+
+---
+
+### 10. 回归修复增量对比（`76115e58bc` vs `78d22bae44` vs `1096c568f2`）
+
+- **测试工具与配置**：`sgl-cpu-tests/bench_moe_gemm`（40 物理核 `taskset -c 0-39`，`OMP_NUM_THREADS=40`，BF16，median ms），对比 `main` 基线（`76115e58bc`） vs 修复前 PR（`78d22bae44`） vs 修复后（`1096c568f2`）。
+
+#### Qwen3.8 Dense INT4 GEMM（`int4_g128`, `bs = 3`）
+
+| Shape (`M × N × K`) | Calls/step | `main` (`76115e58bc`) | 修复前 PR (`78d22bae44`) | 修复后 (`1096c568f2`) | 修复后 vs `main` |
+|---|---:|---:|---:|---:|---:|
+| `3 × 17408 × 5120` | 64 | 0.114 | 0.128 (0.89x) | **0.121** | 0.94x |
+| `3 × 5120 × 8704` | 64 | 0.067 | 0.074 (0.90x) | **0.072** | 0.93x |
+| `3 × 8192 × 5120` | 48 | 0.068 | 0.074 (0.92x) | **0.068** | **1.00x** |
+| `3 × 5120 × 3072` | 64 | 0.039 | 0.041 (0.95x) | **0.033** | **1.16x** |
+| `3 × 7168 × 5120` | 16 | 0.062 | 0.067 (0.93x) | **0.061** | **1.01x** |
+| **加权 256 calls 合计** | **256** | **18.34 ms** | **20.18 ms (+10.0%)** | **18.70 ms (+2.0%)** | **0.98x** |
+
+#### 全 Dtype GEMM `M = 256`（`parallel_2d` 解包复用修复，110 cases 总体 `1.34x`）
+
+| Case | `main` (`76115e58bc`) | 修复前 PR (`78d22bae44`) | 修复后 (`1096c568f2`) | 修复后 vs `main` |
+|---|---:|---:|---:|---:|
+| `gpt-oss-20b fp8 256×2880×2880` | 0.505 | 0.595 (0.85x) | **0.382** | **1.32x** |
+| `deepseek-v3-tp8 fp8 256×4096×7168` | 0.985 | 1.180 (0.84x) | **0.874** | **1.13x** |
+| `qwen3.5-35b-a3b fp8 256×4096×2048` | 0.472 | 0.576 (0.82x) | **0.400** | **1.18x** |
+| `deepseek-v3-tp8 mxfp4 256×4096×7168` | 0.968 | 0.988 (0.98x) | **0.743** | **1.30x** |
+| `deepseek-v3-tp8 int4_g128 256×4096×7168` | 1.250 | 0.982 (1.27x) | **0.740** | **1.69x** |
+
+- **大 Token MoE Prefill Workspace 验证**：`M = 14336, E = 128, topk = 8, N = 512, K = 2048`（~600 MB 临时缓冲）连续 4 次调用耗时 `55.18 -> 45.03 -> 45.03 -> 44.73 ms`，稳定命中 1 GB 常驻池；INT4 MoE 25 cases 相对修复前再提升 `1.03x`（`deepseek-v3 M=16` **+25%~29%**），奇数线程 `T=39` 与 `test_shared_experts.py` 均无退化。
 
 ## Reproduce BKM（跨机性能复测指南）
 
