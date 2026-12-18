@@ -108,6 +108,63 @@ Measured in a clean detached git worktree:
 
 ---
 
+## Key Technical Principle: Why `aligned_vec` Beats `sycl::vec::load/store` on Intel XPU
+
+A recurring pattern across this refactoring series (`#634`, `#656`–`#662`, `[8/N]`, `[9/N]`) is replacing `sycl::vec<T, N>::load/store` with `aligned_vec<T, N>` (`include/sgl_kernel/aligned_vec.h`), a `struct alignas(sizeof(T) * N) { T val[N]; }` accessed via typed `load_aligned` / `store_aligned` pointer dereference.
+
+### Root Cause (Frontend Lowering & IGC Vectorization)
+
+1. **`sycl::vec::load/store` lowers to element-wise scalar IR with weak alignment**:
+   - The SYCL standard allows `sycl::vec::load(offset, multi_ptr)` / `.store(...)` to work on pointers aligned only to `alignof(T)`, not `sizeof(T) * N`.
+   - Consequently, the DPC++/SYCL frontend lowers `value.load/store` into a per-element loop of `align sizeof(T)` scalar loads and stores (e.g., 4 separate 4B `i32` `align 4` ops) rather than a single wide aligned memory transaction.
+   - Downstream in IGC (Intel Graphics Compiler), the backend must *rediscover* contiguity and alignment to coalesce those scalar ops back into a wide UGM message (`d32x4`). In practice, loads are only opportunistically merged, while **stores frequently fail to coalesce and stay scalarized**, emitting 4× as many UGM messages and burning 4× the 64-bit address register pairs.
+2. **`aligned_vec<T, N>` preserves full width + alignment end-to-end**:
+   - Because `aligned_vec<T, N>` is declared `alignas(sizeof(T) * N)` (up to `kArchMaxVecBytes = 16` on Xe2/Xe3P) and dereferenced as a single aggregate, Clang emits a single `align 16`, 16-byte `@llvm.memcpy` / wide vector load-store directly into IGC.
+   - IGC lowers this unconditionally to a single 16B UGM vector load (`load.ugm.d32x4.a64`) and a single 16B UGM vector store (`store.ugm.d32x4.a64`) with a single base address register pair — cutting store message count by **4×**, reducing register pressure, and improving L1/L2 memory throughput.
+
+### Verified IR & Xe2 Gen ISA Comparison (`SaveWindowsPackedKernel`, `[8/N] InklingSconv`)
+
+#### A. `sycl::vec<uint32_t, 4>::load/store`
+
+- **LLVM IR entering IGC (`beforeUnification.ll`)** — already broken into 4B `i32` (`align 4`) scalar loads/stores:
+
+```llvm
+%151 = load i32, ptr addrspace(4) %150, align 4
+store i32 %151, ptr %152, align 4
+%163 = load i32, ptr %162, align 4
+store i32 %163, ptr addrspace(4) %164, align 4
+```
+
+- **Final Xe2 Gen ISA (`simd32_entry_0052.asm`)** — load barely coalesced, **store completely scalarized** into 4 separate 4B stores + 4 sets of 64-bit address registers (`r22`, `r26`, `r30`, `r34`):
+
+```asm
+load.ugm.d32x4.a64  (32|M0)  r10:8    [r5:4]   ; load opportunistically merged into 1x d32x4
+store.ugm.d32.a64   (32|M0)  [r22:4]  r10:2    ; store scalarized into 4 independent 4B stores!
+store.ugm.d32.a64   (32|M0)  [r26:4]  r12:2
+store.ugm.d32.a64   (32|M0)  [r30:4]  r14:2
+store.ugm.d32.a64   (32|M0)  [r34:4]  r16:2
+```
+
+#### B. `aligned_vec<uint32_t, 4>` (`load_aligned` / `store_aligned`)
+
+- **LLVM IR entering IGC (`beforeUnification.ll`)** — preserves full `align 16` + 16-byte semantics:
+
+```llvm
+call void @llvm.memcpy.p0.p4.i64(ptr align 16 %145, ptr addrspace(4) align 16 %141, i64 16, i1 false)
+call void @llvm.memcpy.p4.p0.i64(ptr addrspace(4) align 16 %146, ptr align 16 %5, i64 16, i1 false)
+```
+
+- **Final Xe2 Gen ISA (`simd32_entry_0052.asm`)** — cleanly lowered to 1 wide 16B load + 1 wide 16B store:
+
+```asm
+load.ugm.d32x4.a64   (32|M0)  r6:8     [r1:4]   ; single 16B vector load
+store.ugm.d32x4.a64  (32|M0)  [r14:4]  r6:8     ; single 16B vector store
+```
+
+This single change directly explains the **up to 1.65x speedup** measured on `SaveWindowsPackedKernel` in `[8/N]` (`InklingSconv`), and motivates sweeping all remaining `sycl::vec::load/store` sites across Quantization, Sampling, and HyperConnection.
+
+---
+
 ## Re-Planned Roadmap
 
 Based on the full AOT baseline measurements, remaining work is re-prioritized by **ROI (size reduction + compile speedup + correctness/perf impact)** into three stages:
