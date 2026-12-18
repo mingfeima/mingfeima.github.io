@@ -1,0 +1,174 @@
+# sgl-kernel-xpu SYCL Kernel Refactoring, AOT Size Reduction & Performance Optimization
+
+Systematic SYCL kernel refactoring and optimization across [sgl-project/sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) (Intel XPU Xe2 / Xe3P), targeting three core goals:
+
+1. **Code Simplification & Standardization**: Eliminate duplicated or inconsistent kernel scaffolding, hand-rolled dispatch macros, uncached device queries, scattered profiling blocks, and op-coding-rule violations (`OP-1`–`OP-7`, `SO-1`–`SO-6`).
+2. **AOT `.so` / Wheel Size & Build Time Reduction**: Prune redundant Cartesian-product template instantiations (dead FP64/`double` paths, `VEC=2`, grid-uniform bool axes, single-kernel fragmented `.so` targets) to shrink single-arch wheels and keep future multi-arch (`_xe20 + _xe35`) fat wheels manageable.
+3. **Bug Fixes & Kernel Performance**: Remove unnecessary SLM and work-group barriers on small/medium dimensions, standardize on 16B `aligned_vec` loads/stores (replacing `sycl::vec::load/store`), fix latent correctness bugs (e.g., hardcoded `topk=2` in `MoESum.cpp`), and eliminate `OP-1` host-device syncs that break XPU Graph Capture.
+
+---
+
+## Background & Baseline
+
+### 1. Published Release Wheel Size (`sgl-project/whl`)
+
+| Release Tag | Date | Wheel Filename | Wheel (zip) | Uncompressed | Stripped `.so` Payload | Architectures |
+|---|---|---|---:|---:|---:|---|
+| `sglang-kernel-xpu-v0.8.0` | 2026-12-10 | `sglang_kernel_xpu-0.8.0-cp310-abi3-manylinux_2_38_x86_64.whl` | **67.27 MiB** | 196.89 MiB | **168.83 MiB** (63.25 MiB zipped, 94.3%) | `_xe20` (BMG) |
+| `sglang-kernel-xpu-v0.7.0` | 2026-11-30 | `sglang_kernel_xpu-0.7.0-cp310-abi3-manylinux_2_38_x86_64.whl` | **67.12 MiB** | — | — | `_xe20` (BMG) |
+
+- Local full AOT builds emit ~`250 MiB` of unstripped `.so` files. `auditwheel repair --strip` removes ~`80 MiB` of symbols (`~169 MiB` stripped), and ZIP DEFLATE (~2.7x ratio) compresses the wheel to **67.27 MiB**.
+- Published releases currently contain only `_xe20` (BMG). Shipping a dual-arch `_xe20 + _xe35` (CRI) fat wheel at the current baseline would roughly double the wheel to **~135 MiB** (~365+ MiB uncompressed).
+
+---
+
+### 2. Pre-Refactor Clean Full AOT Build Baseline (`791c267`, prior to `#652`)
+
+Measured in a clean detached git worktree:
+- **Build configuration**: `DPCPP_SYCL_TARGET=bmg` (Xe2), `CMAKE_BUILD_TYPE=Release`, all feature toggles enabled (`USE_MOE=ON`, `USE_FMHA=ON`, `USE_GDN=ON`, `USE_MLA=ON`, `USE_QSA=ON`, `USE_SYCL_JIT=OFF`), 20-core host / 61 GiB RAM.
+- **Wall-clock time**: **85.9 min (5,153 s)**
+  - CMake configure: `3 s`
+  - Pass 1 (`ninja -j 16`): `596 s` (hit `SGL_BUILD_MEMORY_MONITOR` OOM guard at `[188/1046]` when 16 concurrent `xe_fmha_fwd_decode_page` TUs saturated 61 GiB RAM)
+  - Pass 2 (`ninja -j 10`): `4,557 s` (completed remaining 875 targets smoothly, ~29 GiB peak RAM)
+- **Cumulative CPU compile + link time** (`.ninja_log`): **106,352 s (~29.5 core-hours)**
+- **Total artifacts**: **116 `.so` files**, **249.87 MiB** unstripped / **171.12 MiB** stripped, **14,940 `.tgtsym` device kernels**.
+
+#### Breakdown by Module (Sorted by Stripped Size)
+
+| Module | `.so` Count | Unstripped (MiB) | Stripped (MiB) | Total Share | Non-FMHA Share | `.tgtsym` Kernels | CPU Compile Time (s) | Time Share |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **FMHA (FlashAttention)** | 6 | 195.44 | **131.56** | **76.9%** | — | 9,203 | 85,103.1 | **80.0%** |
+| **Norm & RoPE** | 14 | 19.24 | **13.02** | **7.6%** | **32.9%** | 2,188 | 868.5 | 0.8% |
+| **GEMM / MoE Grouped GEMM** | 14 | 6.56 | **5.15** | 3.0% | 13.0% | 1,206 | 10,700.7 | **10.1%** |
+| **GDN & CausalConv1d** | 5 | 6.12 | **5.00** | 2.9% | 12.6% | 413 | 609.2 | 0.6% |
+| **MLA** | 8 | 6.46 | **4.87** | 2.8% | 12.3% | 724 | 5,877.8 | **5.5%** |
+| **MoE Routing / TopK / Sum** | 12 | 2.68 | **2.04** | 1.2% | 5.2% | 201 | 480.7 | 0.5% |
+| **Inkling (Sconv & AttnPrologue)** | 2 | 2.77 | **1.88** | 1.1% | 4.8% | 279 | 127.1 | 0.1% |
+| **Quantization** | 5 | 2.70 | **1.83** | 1.1% | 4.6% | 301 | 211.4 | 0.2% |
+| **LoRA (SGMV / Embedding)** | 15 | 1.89 | **1.32** | 0.8% | 3.3% | 123 | 1,032.7 | 1.0% |
+| **HyperConnection (HC / MHC)** | 8 | 1.13 | **0.86** | 0.5% | 2.2% | 58 | 328.7 | 0.3% |
+| **QSA / Sparse / MQA / Indexer** | 7 | 0.98 | **0.76** | 0.4% | 1.9% | 59 | 311.9 | 0.3% |
+| **Other** (`TripleOps`, `SigmoidMul`, `SwigluAlphaLimit`, etc.) | 7 | 1.01 | **0.75** | 0.4% | 1.9% | 56 | 280.6 | 0.3% |
+| **Extension / Probe / Runtime** | 3 | 1.03 | **0.69** | 0.4% | 1.7% | 0 | 41.1 | 0.0% |
+| **Speculative Decoding** | 3 | 0.57 | **0.42** | 0.2% | 1.1% | 36 | 122.1 | 0.1% |
+| **Sampling & Renorm** | 3 | 0.50 | **0.39** | 0.2% | 1.0% | 23 | 123.2 | 0.1% |
+| **Hadamard** | 1 | 0.38 | **0.25** | 0.1% | 0.6% | 39 | 41.9 | 0.0% |
+| **KV Cache / Transfer** | 2 | 0.29 | **0.22** | 0.1% | 0.6% | 19 | 48.8 | 0.0% |
+| **Activation** | 1 | 0.15 | **0.10** | 0.1% | 0.3% | 12 | 42.4 | 0.0% |
+| **Total** | **116** | **249.87** | **171.12** | **100%** | — | **14,940** | **106,351.8** | **100%** |
+
+#### Top 15 `.so` Files (Stripped)
+
+| # | `.so` | Stripped (MiB) | Share | Kernels | CPU Time (s) |
+|---:|---|---:|---:|---:|---:|
+| 1 | `libsgl-ops-sycl-xe_fmha_fwd_split_decode_page.so` | **59.46** | 34.75% | 4,340 | 32,371 |
+| 2 | `libsgl-ops-sycl-xe_fmha_fwd_decode_page.so` | **42.37** | 24.76% | 3,010 | 33,735 |
+| 3 | `libsgl-ops-sycl-xe_fmha_fwd_decode_nopage.so` | **14.64** | 8.56% | 1,120 | 11,758 |
+| 4 | `libsgl-ops-sycl-xe_fmha_fwd_prefill_page.so` | **9.31** | 5.44% | 419 | 4,204 |
+| 5 | `libsgl-ops-sycl-RMSNorm.so` | **6.00** | 3.50% | 1,127 | 182 |
+| 6 | `libsgl-ops-sycl-xe_fmha_fwd_prefill_nopage.so` | **5.47** | 3.20% | 298 | 2,979 |
+| 7 | `libsgl-ops-sycl-FusedQKNormRope.so` | **4.44** | 2.59% | 758 | 169 |
+| 8 | `libsgl-ops-sycl-gdn_attention.so` | **3.82** | 2.23% | 312 | 142 |
+| 9 | `libsgl-ops-sycl-GroupGemmXe20_inst.so` | **2.24** | 1.31% | 756 | 6,432 |
+| 10 | `libsgl-ops-sycl-mla_decode_kernel.so` | **1.64** | 0.96% | 208 | 1,892 |
+| 11 | `libsgl-ops-sycl-GroupGemmW4A16Xe20_inst.so` | **1.54** | 0.90% | 266 | 2,613 |
+| 12 | `libsgl-ops-sycl-InklingSconv.so` | **1.52** | 0.89% | 263 | 68 |
+| 13 | `libsgl-ops-sycl-mla_sparse_decode_2stage_kernel.so` | **1.21** | 0.70% | 240 | 1,466 |
+| 14 | `libsgl-ops-sycl-mla_prefill_kernel.so` | **1.16** | 0.68% | 96 | 1,238 |
+| 15 | `libsgl-ops-sycl-per_token_group_quant_8bit.so` | **0.74** | 0.43% | 128 | 56 |
+
+#### Key Baseline Takeaways
+
+1. **FMHA dominates the package**: 6 FMHA `.so` libraries account for **76.9% of total stripped size (131.56 MiB)**, **61.6% of device kernels (9,203)**, and **80.0% of CPU compile time (23.6 core-hours)**, and are the sole trigger of host OOM during parallel builds.
+2. **Non-FMHA size is heavily concentrated (39.56 MiB, 23.1%)**: The top 7 non-FMHA families (Norm & RoPE 13.02 + GEMM 5.15 + GDN 5.00 + MLA 4.87 + MoE Routing 2.04 + Inkling 1.88 + Quantization 1.83) make up **85.4%** of all non-FMHA binary size.
+
+---
+
+## Completed & In-Flight PRs
+
+### Phase 0: Shared Kernel Infrastructure (All Merged)
+
+| Status | PR | Summary |
+|---|---|---|
+| Merged | [#609](https://github.com/sgl-project/sgl-kernel-xpu/pull/609) | `[Feat] simplify dtype/bool/vec_size_dispatch` — Streamline dtype/bool/vec_size dispatch macros |
+| Merged | [#615](https://github.com/sgl-project/sgl-kernel-xpu/pull/615) | `[Refactor] Simplify kernel validation, utilities and profiling` — Unify input validation, helpers, and profiling |
+| Merged | [#634](https://github.com/sgl-project/sgl-kernel-xpu/pull/634) | `[Refactor] Unify aligned vector types, vector-size selection, and cached XPU device queries` — Unify `aligned_vec`, `VecUtils.h`, and cached `Device.h` queries |
+| Merged | [#652](https://github.com/sgl-project/sgl-kernel-xpu/pull/652) | `[Refactor] Unify vector-size dispatch with DISPATCH_ALIGNED_VEC_SIZE to shrink AOT .so size` — Unify `DISPATCH_ALIGNED_VEC_SIZE` (dropping `VEC=2`) to shrink AOT `.so` size |
+
+### Phase 1: General SYCL Operator-Family Consolidation, Shrinking & Optimization
+
+| Series | Module | Status | PR / Commit | Key Results |
+|---|---|---|---|---|
+| `[2/N]` | **Activation** | Merged | [#656](https://github.com/sgl-project/sgl-kernel-xpu/pull/656) | Unified activation kernels into `Activation.cpp`; **-40.6% `.so` size**, up to **7.7x speedup** |
+| `[3/N]` | **RMSNorm** | Merged | [#657](https://github.com/sgl-project/sgl-kernel-xpu/pull/657) | Unified RMSNorm kernels into `NormOp`; **-89.8% `.so` size** (`6.00 → ~0.6 MiB`), faster rmsnorm / gemma / mixed-dtype |
+| `[4/N]` | **Norm & RoPE** | Open | [#658](https://github.com/sgl-project/sgl-kernel-xpu/pull/658) | Consolidated `FusedQKNormRope` / `FusedQKRope` / `Rope`, pruned AOT `.so` size, removed SLM bottlenecks |
+| `[5/N]` | **Hadamard** | Open | [#660](https://github.com/sgl-project/sgl-kernel-xpu/pull/660) | `SG=32` register FWHT + swizzled SLM + 2-pass decomposition; **-12.8% kernels**, up to **6.95x speedup** |
+| `[6/N]` | **Quantization** | Open | [#662](https://github.com/sgl-project/sgl-kernel-xpu/pull/662) | Consolidated 5 quant TUs into `Quant.cpp`, replaced `sycl::vec::load/store`, optimized with 0 SLM & 0 barrier |
+| `[8/N]` | **Inkling (`Sconv` & `AttnPrologue`)** | Local Ready | `29ab058` (PR pending) | Dropped dead FP64 instantiations (`AT_DISPATCH_FLOATING_TYPES_V2`), pruned redundant template axes (`263 → 73` kernels in `InklingSconv`), migrated to `aligned_vec` + interior-token fast path; **-59.5% `.so` size**, up to **1.65x speedup** |
+
+---
+
+## Re-Planned Roadmap
+
+Based on the full AOT baseline measurements, remaining work is re-prioritized by **ROI (size reduction + compile speedup + correctness/perf impact)** into three stages:
+
+### Stage 1: Finish Non-FMHA General Operator Families (High Certainty, Low Risk; Target: Cut Non-FMHA Size in Half, `-17` to `-20 MiB`)
+
+1. **Open & land `[8/N]` Inkling (`29ab058`)**, and finish merging `#658`, `#660`, `#662`.
+2. **`[10/N]` GDN & CausalConv1d** (promoted in priority — largest remaining non-FMHA/non-Norm family: **5.00 MiB stripped / 413 kernels**)
+   - Prune unused cross-half-precision state combinations in `gated_delta_rule.hpp` (`DISPATCH_STATE_DTYPE` × `VERIFY_DISPATCH_STATE_DTYPE`).
+   - Deduplicate the 3 `causal_conv1d` header skeletons (`causal_conv1d.hpp`, `chunk_causal_conv1d.hpp`, `chunk_causal_conv1d_tiled.hpp`) and convert perf-neutral axes (`reorder_input`, `width`) to runtime parameters.
+   - Align `DeviceGuard`, `SGL_PERF_SCOPE`, and `int64_t` stride safety.
+   - **Expected impact**: `5.00 → ~1.5–2.0 MiB` (**-60% to -70%**, saving ~3 MiB).
+3. **`[7/N]` MoE Routing / TopK / Sum** (**2.04 MiB stripped / 201 kernels**, includes real correctness fixes)
+   - Fix `MoESum.cpp` (hardcoded `topk=2` breaking `topk=3,4`, non-FP32 accumulation violating `OP-7`, `hidden_size > 1024` OOB assumption) and `MoE_sum_reduce.cpp` (`uint32_t`/`int32` stride overflow `SO-1`/`SO-2`, scalar `VEC=1`, unused `double` via `V3`); merge both into a single vectorized `MoESum.cpp`.
+   - Consolidate duplicated `TopKSigMoid.cpp` + `TopKSoftMax.cpp` (66 kernels); clean up `MoE_fused_gate.cpp` (drop `V3`/`double`) and `MoEPrepareInputs.cpp` (use cached `Device.h`).
+   - **Expected impact**: **-40% to -50%** (~0.9 MiB saved) + eliminates silent miscalculation bugs.
+4. **`[9/N]` Misc Norm (`OP-1` Fix), Sampling & HyperConnection** (**~2.2 MiB unstripped / 15 TUs**)
+   - **`[9a]` Misc Norm & Modulation**: Fix **`OP-1` host-device sync** (`.item<int64_t>()`) in `rmsnorm_indexed_scale_shift.cpp` (unblocking XPU Graph Capture); replace custom `alignas` structs with 16B `aligned_vec` in `rmsnorm_scale_gate.cpp` and `ScaleResidualNormScaleShift.cpp`.
+   - **`[9b]` Sampling & Renorm**: Consolidate 4 TUs (`TopKTopP`, `MinP`, `TopPRenorm`, `TopKRenorm`) into `Sampling.cpp`, replace `sycl::vec::load/store`, audit SLM/barriers.
+   - **`[9c]` HyperConnection (HC / MHC)**: Consolidate 7–8 fragmented TUs (3 of which ship only 1 kernel per `.so`) into `HyperConnection.cpp`, migrate 12 `sycl::vec::load/store` sites to `aligned_vec`.
+   - **Repo-wide cleanup tail**: Remove remaining `OP-1` `.item()` in `EmbeddingLoraAFwd.cpp`, uncached `getDeviceProperties` calls, and manual `CUTLASS_SYCL_PROFILING_ENABLED` blocks.
+
+---
+
+### Stage 2: GEMM / MLA / LoRA Deduplication & Bundling (Medium Effort; `-4` to `-6 MiB` + Faster Builds)
+
+1. **MoE Grouped GEMM Deduplication** (**5.15 MiB stripped / 1,206 kernels / 10.1% of compile time**)
+   - **Low-risk win**: In `src/GroupGemmXe20.cmake`, `fuse_act=false` is currently instantiated 4 times across `foreach(act_type 0 1 2 3)` even though activation is disabled. Deduplicating this alone cuts **~30%–40%** of `GroupGemmXe20_inst` instances and compile time (from 6,432 s).
+   - Evaluate making `with_bias` a runtime branch and auditing whether `fp16` paths in `GroupGemmW4A16Xe20` are required AOT.
+2. **MLA Instantiation Audit** (**4.87 MiB stripped / 724 kernels / 5.5% of compile time**)
+   - Audit `MlaDecodeXe20.cmake` (`half/bf16 × page_size(16,32,64,128) × Q_TILE(1,8)`) and `MlaSparseDecodeXe20.cmake` (making `HAS_ATTN_SINK` runtime cuts sparse decode instances in half).
+   - Evaluate offloading cold `page_size` / `half` variants to the existing `mla_jit.cpp` path.
+3. **LoRA Fragmented `.so` Bundling** (**1.32 MiB / 15 `.so` files**)
+   - Add `chunked_sgmv_lora_expand/shrink`, `gate_up_lora_b`, and `qkv_lora_b` prefixes to `SGL_XE20_BUNDLE_PREFIXES` in `src/BuildOnLinux.cmake` so linker COMDAT folding deduplicates host scaffolding with zero kernel code changes.
+
+---
+
+### Stage 3: FMHA Overhaul (Decisive Lever; Target: `-70` to `-110 MiB` + 60%+ Faster Builds)
+
+FMHA accounts for **76.9% of stripped `.so` size (131.56 MiB)** and **80.0% of compile time**. Reducing the single-arch wheel from `67 MiB` to `20–30 MiB` (and keeping dual-arch fat wheels compact) requires tackling FMHA directly:
+
+1. **Runtime-ize inner template axes**: Evaluate converting low-frequency / grid-uniform template flags (`LocalMask`, `return_softmax_lse`, `Softcap`, `Sink`, `RelBias`) into runtime branches or a smaller fast/general split (**50%–75% kernel reduction**).
+2. **Evaluate unifying `decode_page` (42.37 MiB) and `split_decode_page` (59.46 MiB)**: Together these two libraries consume **59.5%** of the entire wheel; benchmark whether a unified path (with `num_splits == 1` fast path) can replace maintaining two full Cartesian products.
+3. **Hybrid AOT + Runtime-JIT**: Leverage the existing `src/jit/fmha_jit.cpp` infrastructure — compile only hot production shapes AOT (e.g., `bf16`, `head_dim ∈ {64, 128, 256}`, `page_size = 64`, `QG ∈ {1, 4, 8}`) and fall back to cached Runtime-JIT for cold combinations (`fp16`, `head_dim ∈ {72, 80, 96, 192, 512}`, `e5m2`, `nopage`, `alibi/rel_bias`, `LSE`).
+
+---
+
+## Projected Impact Summary
+
+| Milestone | Scope | Projected Stripped `.so` | Projected Single-Arch `.whl` (zip) |
+|---|---|---:|---:|
+| **Baseline (`791c267`)** | All 116 `.so` targets | `171.12 MiB` | `~67 MiB` |
+| **After Stage 1** | `[2/N]`–`[10/N]` all merged | `~151–154 MiB` (non-FMHA halved) | `~59–60 MiB` |
+| **After Stage 2** | + GEMM dedup / MLA pruning / LoRA bundling | `~146–150 MiB` (faster builds) | `~56–58 MiB` |
+| **After Stage 3** | + FMHA template pruning / Hybrid AOT+JIT | **`~40–75 MiB`** (-60%+ build time) | **`~18–30 MiB`** |
+
+---
+
+## Verification & Quality Bar (Per PR)
+
+- Record before/after `.so` size (unstripped & stripped) and `readelf -p .tgtsym` kernel count.
+- Pass all targeted `tests/test_*.py` suites, plus boundary, rejected-dtype, and `torch.xpu.XPUGraph` capture/replay tests.
+- Run before/after A/B benchmarks (`benchmark/bench_*.py`) on Intel XPU (no regressions; report speedups).
+- Pass `scan_op_rules.py --diff main`, `scan_stride_overflow.py --diff main`, and `pre-commit run --all-files`.
