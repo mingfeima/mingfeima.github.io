@@ -71,14 +71,14 @@ kernels.
 
 | Component / Kernel | CUDA | Intel XPU (Current) | Xeon CPU (Current) |
 | :--- | :--- | :--- | :--- |
-| **KDA `o_norm` (`FusedRMSNormGated`, `sigmoid`)** | Triton | Shared Triton kernel (no dedicated SYCL kernel) | **Broken**: `fused_rmsnorm_gated_cpu` asserts `activation == "silu"` |
+| **KDA `o_norm` (`FusedRMSNormGated`, `sigmoid`)** | Triton | Shared Triton kernel (no dedicated SYCL kernel) | **Done**: supported in `fused_rmsnorm_gated_cpu` ([PR #54917](https://github.com/sgl-project/sglang/pull/54917)) |
 | **KDA prefill `causal_conv1d_fn`** | Triton/CUDA | `causal_conv1d_fn_xpu` exists in GDN, not wired to KDA | `causal_conv1d_fn_cpu` exists in GDN, not wired to KDA (`update` is wired) |
 | **KDA prefill `chunk_kda`** | Triton / FlashInfer | Generic Triton `chunk_kda` (not wired to XPU-tuned FLA) | **Missing**: needs `chunk_kda_cpu` (extend from `chunk_gated_delta_rule_cpu`) |
-| **KDA decode / verify (`is_kda` + `lower_bound`)** | Triton / CuTe DSL / FlashInfer | XPU-tuned file has `is_kda` & `lower_bound`, but `kda_triton.py` does not dispatch to it | **Missing**: `fused_sigmoid_gating_delta_rule_update_cpu` lacks `is_kda` and `lower_bound` |
+| **KDA decode / verify (`is_kda` + `lower_bound`)** | Triton / CuTe DSL / FlashInfer | XPU-tuned file has `is_kda` & `lower_bound`, but `kda_triton.py` does not dispatch to it | **Done**: supported in `fused_sigmoid_gating_delta_rule_update_cpu` ([PR #54628](https://github.com/sgl-project/sglang/pull/54628)) |
 | **KDA decode 3-in-1 (`kda_fused_decode`: conv + recurrence + `o_norm`)** | SM90 / SM100 | Missing | Missing |
-| **mHC single-layer `hc_pre` (incl. Sinkhorn-20 + fused `out_norm`) & `hc_post`** | TileLang | **Missing** (falls back to eager PyTorch `_mhc_pre_torch` / `_mhc_post_torch`) | **Missing** (falls back to eager PyTorch `_mhc_pre_torch` / `_mhc_post_torch`) |
-| **mHC cross-layer `hc_ffn_post_pre` fusion** | TileLang | Missing | Missing |
-| **Clamped SwiGLU (`silu_and_mul_clamp`, `limit=10.0`)** | CUDA JIT | `sgl_kernel.silu_and_mul_clamp` exists | **Broken**: no CPU branch; attempts CUDA JIT |
+| **mHC single-layer `hc_pre` (incl. Sinkhorn-20 + fused `out_norm`) & `hc_post`** | TileLang | **Missing** (falls back to eager PyTorch `_mhc_pre_torch` / `_mhc_post_torch`) | **PR Open**: `mhc_pre_cpu` / `mhc_post_cpu` + DSV4.1 split ops ([PR #60044](https://github.com/sgl-project/sglang/pull/60044)) |
+| **mHC cross-layer `hc_ffn_post_pre` fusion** | TileLang | Missing | **PR Open**: `mhc_fused_post_pre_cpu` with AMX-BF16x2 + `cpu::Workspace` ([PR #60044](https://github.com/sgl-project/sglang/pull/60044)) |
+| **Clamped SwiGLU (`silu_and_mul_clamp`, `limit=10.0`)** | CUDA JIT | `sgl_kernel.silu_and_mul_clamp` exists | **PR Open**: `silu_and_mul_clamp_cpu` ([PR #54950](https://github.com/sgl-project/sglang/pull/54950)) |
 | **FP8 MoE with `swiglu_limit=10.0`** | Cutlass / Triton / DeepGEMM | `fused_experts` passes `swiglu_limit` (needs verification) | **Bug/Missing**: `fp8.py` passes `limit=None` to `fused_experts_cpu` |
 | **MoE Router (`E=288`, `topk=8`, sigmoid, fp32 bias)** | JIT / FlashInfer | **Fallback to PyTorch**: `topk_sigmoid` caps `E<=256`; `moe_fused_gate` requires `is_power_of_two(E)` | `biased_grouped_topk_cpu` exists (needs validation for `E=288`, fp32 bias, fused shared expert) |
 | **Shared expert fused into routed MoE (`288 -> 289`)** | SM80+ | Blocked by `shared_experts_fusion_disable_reason` (non-CUDA only allows HIP gfx950) | Blocked by `shared_experts_fusion_disable_reason` |
@@ -169,6 +169,15 @@ kernels.
   - Run `sgl-eval` (e.g. GSM8K) on GLM-5-Next for both Xeon CPU and Intel XPU after P0 bring-up and after each P1/P2 fusion lands.
 - **Performance Profiling**:
   - Profile layer-by-layer breakdown (KDA vs DSA/KPool vs mHC vs MoE) on both prefill and decode using `perf`/`vtune` (Xeon) and `unitrace`/PyTorch profiler (XPU) to validate that each fusion removes a measured bottleneck.
+
+## Progress & PR Tracker (Xeon CPU)
+
+| # | PR | Scope | Status | Highlights |
+| :--- | :--- | :--- | :--- | :--- |
+| `[1/N]` | [sglang#54628](https://github.com/sgl-project/sglang/pull/54628) | KDA decode & MTP target verify on CPU | Merged | `is_kda` + `lower_bound` support in `fused_sigmoid_gating_delta_rule_update_cpu` |
+| `[2/N]` | [sglang#54917](https://github.com/sgl-project/sglang/pull/54917) | KDA `o_norm` sigmoid activation | Merged | `activation="sigmoid"` in `fused_rmsnorm_gated_cpu` |
+| `[3/N]` | [sglang#54950](https://github.com/sgl-project/sglang/pull/54950) | Clamped SwiGLU (`silu_and_mul_clamp`) | Open | Native CPU `silu_and_mul_clamp_cpu` |
+| `[4/N]` | [sglang#60044](https://github.com/sgl-project/sglang/pull/60044) | mHC CPU kernels (`pre`, `post`, `fused_post_pre`, DSV4.1 split ops) | Open | `N=4` specialized, `cpu::Workspace`, `PackedWeightCache` (first BF16 call prepack), AMX-BF16x2 BRGEMM (`S>=128`), AVX-512 4-token tiling, Split-K/Split-H decode, `torch.compile(fullgraph=True)`. Xeon 40T (`H=4096`): `mhc_pre_cpu` 14.0x–165.8x vs eager (`30.4 us` @ `S=1`, `386.9 us` @ `S=1K`, `1404.4 us` @ `S=4K`); `mhc_post_cpu` 10.5x–303.2x (`5.9 us` @ `S=1`, `105.9 us` @ `S=1K`); `mhc_fused_post_pre_cpu` 1.06x–1.59x vs unfused & 15.1x–173.4x vs eager (`33.9 us` @ `S=1`, `61.5 us` @ `S=20`, `2807.3 us` @ `S=4K`) |
 
 ## Deliverables
 
