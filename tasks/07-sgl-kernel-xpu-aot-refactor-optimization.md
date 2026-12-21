@@ -104,6 +104,7 @@ Measured in a clean detached git worktree:
 | `[4/N]` | **Norm & RoPE** | Open | [#658](https://github.com/sgl-project/sgl-kernel-xpu/pull/658) | Consolidated `FusedQKNormRope` / `FusedQKRope` / `Rope`, pruned AOT `.so` size, removed SLM bottlenecks |
 | `[5/N]` | **Hadamard** | Open | [#660](https://github.com/sgl-project/sgl-kernel-xpu/pull/660) | `SG=32` register FWHT + swizzled SLM + 2-pass decomposition; **-12.8% kernels**, up to **6.95x speedup** |
 | `[6/N]` | **Quantization** | Open | [#662](https://github.com/sgl-project/sgl-kernel-xpu/pull/662) | Consolidated 5 quant TUs into `Quant.cpp`, replaced `sycl::vec::load/store`, optimized with 0 SLM & 0 barrier |
+| `[7/N]` | **MoE Routing / TopK / Sum** | Open | [#667](https://github.com/sgl-project/sgl-kernel-xpu/pull/667) | Merged 5 TUs into 3 (`MoESum.cpp`, `MoETopKGate.cpp`, `MoE_fused_gate.cpp`) + `SubGroupReduce.h`; fixed `topk=3,4` / FP32 acc / `hidden_size > 1024` / 32-bit stride bugs; 32-lane `SG=32` `moe_fused_gate` + constant XOR butterflies; **-41.3% unstripped / -42.6% stripped `.so` size**, **-50.5% kernels** (`109 → 54`), up to **3.27x speedup** (`moe_fused_gate`), **416.4 GB/s** (`moe_sum_reduce`) |
 | `[8/N]` | **Inkling (`Sconv` & `AttnPrologue`)** | Local Ready | `29ab058` (PR pending) | Dropped dead FP64 instantiations (`AT_DISPATCH_FLOATING_TYPES_V2`), pruned redundant template axes (`263 → 73` kernels in `InklingSconv`), migrated to `aligned_vec` + interior-token fast path; **-59.5% `.so` size**, up to **1.65x speedup** |
 
 ---
@@ -171,16 +172,17 @@ Based on the full AOT baseline measurements, remaining work is re-prioritized by
 
 ### Stage 1: Finish Non-FMHA General Operator Families (High Certainty, Low Risk; Target: Cut Non-FMHA Size in Half, `-17` to `-20 MiB`)
 
-1. **Open & land `[8/N]` Inkling (`29ab058`)**, and finish merging `#658`, `#660`, `#662`.
+1. **Open & land `[8/N]` Inkling (`29ab058`)**, and finish merging `#658`, `#660`, `#662`, `#667`.
 2. **`[10/N]` GDN & CausalConv1d** (promoted in priority — largest remaining non-FMHA/non-Norm family: **5.00 MiB stripped / 413 kernels**)
    - Prune unused cross-half-precision state combinations in `gated_delta_rule.hpp` (`DISPATCH_STATE_DTYPE` × `VERIFY_DISPATCH_STATE_DTYPE`).
    - Deduplicate the 3 `causal_conv1d` header skeletons (`causal_conv1d.hpp`, `chunk_causal_conv1d.hpp`, `chunk_causal_conv1d_tiled.hpp`) and convert perf-neutral axes (`reorder_input`, `width`) to runtime parameters.
    - Align `DeviceGuard`, `SGL_PERF_SCOPE`, and `int64_t` stride safety.
    - **Expected impact**: `5.00 → ~1.5–2.0 MiB` (**-60% to -70%**, saving ~3 MiB).
-3. **`[7/N]` MoE Routing / TopK / Sum** (**2.04 MiB stripped / 201 kernels**, includes real correctness fixes)
-   - Fix `MoESum.cpp` (hardcoded `topk=2` breaking `topk=3,4`, non-FP32 accumulation violating `OP-7`, `hidden_size > 1024` OOB assumption) and `MoE_sum_reduce.cpp` (`uint32_t`/`int32` stride overflow `SO-1`/`SO-2`, scalar `VEC=1`, unused `double` via `V3`); merge both into a single vectorized `MoESum.cpp`.
-   - Consolidate duplicated `TopKSigMoid.cpp` + `TopKSoftMax.cpp` (66 kernels); clean up `MoE_fused_gate.cpp` (drop `V3`/`double`) and `MoEPrepareInputs.cpp` (use cached `Device.h`).
-   - **Expected impact**: **-40% to -50%** (~0.9 MiB saved) + eliminates silent miscalculation bugs.
+3. **`[7/N]` MoE Routing / TopK / Sum** (**PR [#667](https://github.com/sgl-project/sgl-kernel-xpu/pull/667) Open**, covers 5 core TUs `1,301.9 KiB` unstripped / `990.9 KiB` stripped / `109` kernels; family baseline `2.04 MiB` stripped / `201` kernels including `MoEPrepareInputs` & `MoEAlign`)
+   - Merged `MoESum.cpp` + `MoE_sum_reduce.cpp` into a single 2D-grid 16B `aligned_vec` `MoESum.cpp` (`DISPATCH_ALIGNED_VEC_SIZE`, FP32 acc, `int64_t` strides), fixing the hardcoded `k < 2` (`topk=3,4`), `hidden_size > 1024`, and 32-bit stride overflow bugs and dropping `double` (`178.9 → 139.5 KiB` unstripped / `125.4 → 99.2 KiB` stripped, `13 → 11` kernels; **416.4 GB/s**, **1.08x–1.09x** vs. `main`).
+   - Consolidated `TopKSigMoid.cpp` + `TopKSoftMax.cpp` into `MoETopKGate.cpp` (`652.6 → 341.3 KiB` unstripped / `468.0 → 245.2 KiB` stripped, `66 → 28` kernels, **-57.6%** kernels) with `FIXED_TPR=32` (`E=256/512` parity/faster vs. `main`), constant-index clear, 16B bias loads, `native::exp2`, and compile-time constant XOR butterflies (`SubGroupReduce.h`).
+   - Optimized `MoE_fused_gate.cpp` with a full 32-lane `SG=32` register kernel for `E ∈ {128, 256, 512}` (`G <= 32`, eliminating 75% idle lanes on DeepSeek-V3 `256/8`), dropped `double` (`470.3 → 282.9 KiB` unstripped / `397.5 → 223.9 KiB` stripped, `30 → 15` kernels), hardened entry checks (`CHECK_SAME_DEVICE`), and fixed `num_expert_group` in the dynamic fallback (**2.80x–3.27x speedup** on Arc Pro B60, `M=1024: 64.03 → 20.93 us`).
+   - **Verified impact (5 → 3 `.so`)**: `1,301.9 → 763.7 KiB` unstripped (**-41.3%**), `990.9 → 568.3 KiB` stripped (**-42.6%**), `109 → 54` kernels (**-50.5%**), `-302` net LOC; `MoEPrepareInputs.cpp` (`Device.h` / profiling cleanup) left as an optional follow-up.
 4. **`[9/N]` Misc Norm (`OP-1` Fix), Sampling & HyperConnection** (**~2.2 MiB unstripped / 15 TUs**)
    - **`[9a]` Misc Norm & Modulation**: Fix **`OP-1` host-device sync** (`.item<int64_t>()`) in `rmsnorm_indexed_scale_shift.cpp` (unblocking XPU Graph Capture); replace custom `alignas` structs with 16B `aligned_vec` in `rmsnorm_scale_gate.cpp` and `ScaleResidualNormScaleShift.cpp`.
    - **`[9b]` Sampling & Renorm**: Consolidate 4 TUs (`TopKTopP`, `MinP`, `TopPRenorm`, `TopKRenorm`) into `Sampling.cpp`, replace `sycl::vec::load/store`, audit SLM/barriers.
