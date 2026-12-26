@@ -94,3 +94,11 @@ Heavily Pareto-skewed: **Top 3 files = 49.8% (30.2 min)**, **Top 9 files (8%) = 
 ### Step 4: Parallel Sharding & Persistent JIT Cache
 - **Calibrate `estimated_time` & shard PR tests**: update `tests/run_suite.py` with measured durations and enable 2–4x parallel execution via `--auto-partition-id / --auto-partition-size` across multiple `sglang-bmg` runners or `ZE_AFFINITY_MASK`-isolated GPUs.
 - **Persist JIT caches**: mount host-side persistent cache volumes for SYCL/Triton/`sgl_kernel.jit` binaries (keyed by compiler version and source hash) in `sgl-kernel-nightly.yml` and `pr-test-xpu.yml`, cutting Nightly JIT FMHA compilation from 4h to minutes and `test_jit_kernels.py` from 127s to <15s.
+
+---
+
+## PR Tracker
+
+| # | Phase | PR | Branch | Scope & Verified Impact | Status |
+|---:|---|---|---|---|---|
+| 1 | Step 1 | [sgl-kernel-xpu#683](https://github.com/sgl-project/sgl-kernel-xpu/pull/683) | `ci/optimize-slow-tests` | `conftest.py` conditional cache flush + optimize `test_flash_mla_decode`, `test_moe_align`, `test_topk_transform`, `test_sampling`. Local B60: `test_sampling` `97.39s -> 15.77s` (6.2x), `test_moe_align` `19.14s` (zero Triton JIT, vs 179s CI), `test_activation` `46.23s -> 36.20s` (-22%). | Open (CI running) |
