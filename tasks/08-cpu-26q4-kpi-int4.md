@@ -1,0 +1,157 @@
+# [CPU] Xeon 26'Q4 INT4 KPI: Gap Analysis and Optimization Plan
+
+在 PR [#57155](https://github.com/sgl-project/sglang/pull/57155)（CPU MoE / GEMM 算子优化）合入 SGLang `main` 后，Xeon INT4 关键模型的 TTFT 与 TPOT 均取得显著加速，但 P0 模型距离 26'Q4 Projection 目标（≥ 90%）仍有明显差距。本文梳理 26'Q4 KPI 模型清单、当前性能状态与 Profiling 拆解、各模型核心 Hotspot 算子及受 TP 切分影响的真实 shape，并制定下一步优化计划。
+
+---
+
+## 1. 26'Q4 KPI Model List
+
+| 模型 (INT4) | 优先级 | 达成目标 | 架构特征 | 典型 Xeon TP | JIRA | 当前状态 |
+|---|---:|---:|---|---:|---|---|
+| **Qwen3.8-27B** | **P0** | **≥ 90%** | 64L Dense + Hybrid GDN（48 GDN + 16 Full Attn） | TP=2 | `SGLANGT-1948` | 已实测 & 有 Prefill/Decode Profiling，**未达标** |
+| **gemma-4-26B-A4B** | **P0** | **≥ 90%** | 30L MoE (`E=128, topk=8`) + Dense MLP + 25 SWA / 5 Global Attn | TP=2 | `SGLANGT-1949` | 已实测 & 有 Prefill/Decode Profiling，**未达标** |
+| **Qwen3.6-35B-A3B** | **P1** | **≥ 80%** | 40L MoE (`E=256, topk=8`) + Shared Expert + Hybrid GDN（30 GDN + 10 Full Attn） | TP=1 / TP=2 | `SGLANGT-1951` | 已实测 & 有 Prefill Profiling；**TPOT 已达标**，TTFT 差 3.6pp |
+| **Granite** | 待定 | 待定 | Dense（Granite 4.2 系列） | 待定 | — | 刚合入上游，待补验证与 Profiling |
+| **Nemotron** | 待定 | 待定 | Hybrid Mamba2 + MoE + Attn | 待定 | — | 尚未合入上游，待补状态与 Profiling |
+| **Ministral** | 待定 | 待定 | Dense（Ministral-3 系列） | 待定 | — | 尚未合入上游，待补状态与 Profiling |
+
+---
+
+## 2. 目前状态与性能分析
+
+### 2.1 端到端 KPI 现状
+
+对比基线：WW52 weekly baseline (`353db6c`) → SGLang `main` (`2a22cba`，含 PR `#57155` `326c444`)：
+
+| Model (INT4) | TTFT Before (ms) | TTFT After (ms) | TTFT Speedup | % TTFT Proj | TPOT Before (ms) | TPOT After (ms) | TPOT Speedup | % TPOT Proj | Target |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---|
+| **Qwen3.8-27B** | 5924.08 | 3369.86 | 1.76× | **70.93%** | 64.96 | 62.08 | 1.05× | **60.78%** | P0 / ≥ 90% |
+| **gemma-4-26B-A4B** | 10636.07 | 3941.51 | 2.70× | **74.39%** | 78.67 | 64.46 | 1.22× | **79.69%** | P0 / ≥ 90% |
+| **Qwen3.6-35B-A3B** | 4777.73 | 3874.21 | 1.23× | **76.39%** | 55.56 | 51.20 | 1.09× | **97.92%** | P1 / ≥ 80% |
+
+### 2.2 分模型 Profiling 拆解与根因分析
+
+#### (1) Qwen3.8-27B (`SGLANGT-1948`, TP=2, rank mean)
+
+- **Prefill（1 × 2048 tokens）**：Profile step `1698.10 ms` vs Projection `1024.47 ms`，总 Gap **`+673.63 ms`**。
+  - **Dense GEMM**：`1221.46` vs `849.54 ms`（**`+371.92 ms`**，占总 Gap **55.2%**）— 第一大瓶颈。
+  - **Communication**：`108.71` vs `10.44 ms`（**`+98.26 ms`**，14.6%）。
+  - **GDN**：`169.88` vs `79.87 ms`（**`+90.00 ms`**，13.4%）。
+  - **Small ops + Idle + Tensor glue**：`84.39 (+54.92)` + `53.36` + `19.38 ms`。
+- **Decode（batch=3, 5 post-warmup steps）**：Profile step `53.16 ms` vs Projection `37.73 ms`，总 Gap **`+15.43 ms`**。
+  - **Dense GEMM**：`33.60` vs `25.03 ms`（**`+8.58 ms`**，占总 Gap **55.6%**）— 第一大瓶颈。
+  - **GDN**：`4.77` vs `1.96 ms`（**`+2.81 ms`**，18.2%）。
+  - **Compiled-region gaps + Step start/end**：`2.27 + 0.73 = 3.00 ms`（19.4%）。
+  - **Small ops + Communication**：`1.86 (+1.82)` + `1.58 (+1.56) ms`。
+
+#### (2) gemma-4-26B-A4B (`SGLANGT-1949`, TP=2)
+
+- **Prefill（OP-level 拆解）**：
+  - **`fused_experts_cpu`** (30 calls)：TP0 `1733.17` / TP1 `1544.78` vs Proj `835.71 ms`（Avg Gap **`+803.27 ms`**，实测慢 ~2×）— 第一大瓶颈。
+  - **`int4_scaled_mm_cpu` 合计**（QKV `+218.96` + FFN2 `+115.32` + Attn Proj `+112.16` + Gate/Up `+95.64`）：总 Avg Gap **`+542.07 ms`** — 第二大瓶颈。
+  - **Communication 合计**（`shm_allreduce — MoE` `+154.28` + `Dense MLP` `+101.38` + `shm_allreduce_gemma_norm_cpu` `+51.43`）：总 Avg Gap **`+307.09 ms`**。
+  - **`extend_attention_cpu — Global`** (5 calls)：`185.58 / 168.82` vs `81.21 ms`（Avg Gap **`+95.99 ms`**）。
+  - **`gelu_tanh_and_mul_cpu`** (30 calls)：`60.21 / 56.51` vs `2.73 ms`（Avg Gap **`+55.63 ms`**，慢 ~22×）。
+- **Decode（OP-level 拆解）**：
+  - **`decode_attention_cpu — SWA`** (25 calls)：`10.50 / 10.40` vs `7.35 ms`（Avg Gap **`+3.10 ms`**）— Decode 第一大瓶颈。
+  - **Communication 合计**：`shm_allreduce_gemma_norm_cpu` (`+0.98`) + `MoE` (`+0.50`) + `Dense MLP` (`+0.43`) = **`+1.91 ms`**。
+  - **`int4_scaled_mm_cpu`**：Attn Proj (`+0.78`) + FFN2 (`+0.64`) = **`+1.42 ms`**。
+  - **`weight_packed_linear — Router GEMM`** (30 calls)：`0.83 / 0.81` vs `0.09 ms`（Avg Gap **`+0.73 ms`**，慢 ~9×）。
+
+#### (3) Qwen3.6-35B-A3B (`SGLANGT-1951`)
+
+- **TPOT 已达 97.92%**，远超 P1 ≥ 80% 目标；**TTFT 为 76.39%**，仅差 3.6pp。
+- **Prefill（1 × 2048 tokens）**：Profile step `370.02 ms` vs Projection `301.43 ms`，总 Gap **`+68.59 ms`**。
+  - **Routed MoE 反而超预期**：`129.71` vs `166.03 ms`（**`-36.32 ms`**），说明 INT4 MoE 并非在所有模型上都慢。
+  - 真正拉低 TTFT 的前三项：**GDN**（`+33.75 ms`）、**Dense GEMM**（`+22.82 ms`）、**Communication**（`+22.54 ms`），以及 Router（`+6.03 ms`）、Shared gate/merge（`+4.16 ms`）、Attn core（`+4.21 ms`）。
+
+### 2.3 关键共性洞察
+
+1. **INT4 Dense GEMM 在 Prefill 与 Decode 走两条完全不同的内核路径**：
+   - `can_use_brgemm` 阈值为 `M > 4`：Prefill（`M ≥ 256`）走 `unpack_int4_to_int8` + AMX `brgemm`；Decode（`M = 1, 3, 4`）走 `tinygemm_kernel_int4_w4a8_small_m`（AVX-512 VNNI）。
+   - Qwen3.8-27B 在 Prefill（+372 ms）与 Decode（+8.58 ms）均以 Dense GEMM 为第一大 Gap，两条路径都需要针对性优化。
+2. **INT4 MoE 的瓶颈高度集中在 Gemma-4 TP=2 的特定配置**：
+   - `Qwen3.6-35B-A3B` MoE 已快于 Projection，而 `gemma-4-26B-A4B`（TP=2，`E=128, topk=8, N=352, K=2816, gelu`）慢 2×，需重点排查 `N=352`（非 128 对齐 / 11×32 tile 切分）、`gelu` 激活路径、group size（如 `gs=32`）以及 per-expert `m_size` 分布下的 unpack / BRGEMM 效率。
+3. **Gemma-4 Prefill 的通信 Gap 包含明显的 TP 计算不均等待**：
+   - `fused_experts_cpu` 上 TP0 比 TP1 慢 **188.4 ms**（`1733.2` vs `1544.8 ms`），随后的 `shm_allreduce — MoE` 上 TP1 比 TP0 多等了 **195.5 ms**（`299.7` vs `104.1 ms`）。这部分通信 Gap 本质上是 TP0/TP1 负载不均或绑核/NUMA 抖动造成的 barrier 等待，优先解决算子本身即可同步释放通信时间。
+
+---
+
+## 3. 主要 Hotspot 算子及按模型的 Shape（含 TP 切分）
+
+> 约定：
+> - **GEMM** 按 `(N, K)` 表示 per-rank 输出维度 × 输入维度；**MoE** 按 `(E, topk, N, K)` 表示 per-rank intermediate size `N`。
+> - **M 维度**：Decode 重点看 `M ∈ {1, 3, 4, 16}`（覆盖 `bs=3` small-M 路径）；Prefill 重点看 `M ∈ {256, 512, 1024, 2048, 4096}`（覆盖 `1×2048`）。
+
+### 3.1 Dense GEMM（`int4_scaled_mm_cpu` / `weight_packed_linear`）
+
+| 模型 | Layer / OP | TP 切分方式 | Full `(N, K)` | Per-Rank `(N, K)` | 重点阶段 |
+|---|---|---|---:|---:|---|
+| **Qwen3.8-27B** (TP=2) | MLP `gate_up_proj` (64L) | ColumnParallel (`N/TP`) | `(34816, 5120)` | **`(17408, 5120)`** | Prefill + Decode |
+| | MLP `down_proj` (64L) | RowParallel (`K/TP`) | `(5120, 17408)` | **`(5120, 8704)`** | Prefill + Decode |
+| | GDN `in_proj_qkvz` (48L) | ColumnParallel (`N/TP`) | `(16384, 5120)` | **`(8192, 5120)`** | Prefill + Decode |
+| | Attn `qkv_proj` (16L, gated Q) | ColumnParallel (`N/TP`) | `(14336, 5120)` | **`(7168, 5120)`** | Prefill + Decode |
+| | GDN / Attn `o_proj` (64L) | RowParallel (`K/TP`) | `(5120, 6144)` | **`(5120, 3072)`** | Prefill + Decode |
+| **gemma-4-26B-A4B** (TP=2) | SWA `qkv_proj` (25L) | ColumnParallel (`N/TP`) | `(8192, 2816)` | **`(4096, 2816)`** | Prefill + Decode |
+| | Global `qkv_proj` (5L, `d=512`) | ColumnParallel (`N/TP`) | `(10240, 2816)` | **`(5120, 2816)`** | Prefill |
+| | SWA `o_proj` (25L) | RowParallel (`K/TP`) | `(2816, 4096)` | **`(2816, 2048)`** | Prefill + Decode |
+| | Global `o_proj` (5L) | RowParallel (`K/TP`) | `(2816, 8192)` | **`(2816, 4096)`** | Prefill |
+| | Dense MLP `gate_up` (30L) | ColumnParallel (`N/TP`) | `(4224, 2816)` | **`(2112, 2816)`** | Prefill |
+| | Dense MLP `down_proj` (30L) | RowParallel (`K/TP`) | `(2816, 2112)` | **`(2816, 1056)`** *(K%128≠0, K%32=0)* | Prefill + Decode |
+| | Router `proj` (30L, BF16) | Replicated (不切分) | `(128, 2816)` | **`(128, 2816)`** | Decode (`+0.73 ms`) |
+| **Qwen3.6-35B-A3B** (TP=1/2) | GDN `in_proj_qkvz` (30L) | ColumnParallel (`N/TP`) | `(12288, 2048)` | TP1 `(12288, 2048)` / TP2 `(6144, 2048)` | Prefill |
+| | Attn `qkv_proj` (10L) | ColumnParallel (`N/TP`) | `(9216, 2048)` | TP1 `(9216, 2048)` / TP2 `(4608, 2048)` | Prefill |
+| | GDN / Attn `o_proj` (40L) | RowParallel (`K/TP`) | `(2048, 4096)` | TP1 `(2048, 4096)` / TP2 `(2048, 2048)` | Prefill |
+| | Shared Expert `gate_up` / `down` | Col / Row | `(1024, 2048)` / `(2048, 512)` | TP2 `(512, 2048)` / `(2048, 256)` | Prefill |
+
+### 3.2 Fused MoE（`fused_experts_cpu`）
+
+| 模型 | TP | Per-Rank `(E, topk, N, K)` | Activation | 重点阶段与说明 |
+|---|---:|---|---|---|
+| **gemma-4-26B-A4B** | **TP=2** | **`(128, 8, 352, 2816)`** *(N=11×32, N%128≠0)* | `gelu` | **Prefill 最大 Gap (`+803.3 ms`)**；同时看 Decode `M=1, 3, 4` |
+| **gemma-4-26B-A4B** | TP=1 | `(128, 8, 704, 2816)` | `gelu` | TP=1 对照 |
+| **Qwen3.6-35B-A3B** | **TP=1 / TP=2** | **`(256, 8, 512, 2048)`** / **`(256, 8, 256, 2048)`** | `silu` | Prefill 达标对照组 |
+
+### 3.3 非 GEMM / MoE 重点 Hotspot
+
+| 算子 | 对应模型 | Per-Rank Shape (TP=2) | 重点阶段 & Gap |
+|---|---|---|---|
+| **GDN** (`chunk_gated_delta_rule` / `recurrent_update`) | **Qwen3.8-27B** | `H=8, Hv=24, D=128`, 48L, `T=2048` / `bs=3` | Prefill `+90.0 ms`, Decode `+2.81 ms` |
+| **GDN** | **Qwen3.6-35B-A3B** | TP1 `(16, 32, 128)` / TP2 `(8, 16, 128)`, 30L, `T=2048` | Prefill `+33.75 ms`（该模型第一大 Gap） |
+| **`decode_attention_cpu — SWA`** | **gemma-4-26B-A4B** | `num_heads=8, num_kv_heads=4, head_dim=256, window=1024`, 25L | Decode **`+3.10 ms`**（该模型 Decode 第一大 Gap） |
+| **`extend_attention_cpu — Global`** | **gemma-4-26B-A4B** | `num_heads=8, num_kv_heads=1, head_dim=512, T=2048`, 5L | Prefill `+95.99 ms` |
+| **`gelu_tanh_and_mul_cpu`** | **gemma-4-26B-A4B** | `M=2048, N=1056`（Dense MLP intermediate/2）, 30L | Prefill `+55.63 ms`（慢 22×） |
+
+---
+
+## 4. 下一步计划
+
+按 P0 KPI 达标收益与投入产出比排优先级：
+
+### P0-1：INT4 Dense GEMM（`int4_scaled_mm_cpu`）双路径深度优化
+- **覆盖收益**：Qwen3.8-27B Prefill (`+371.9 ms`) & Decode (`+8.58 ms`)、Gemma-4 Prefill (`+542.1 ms`) & Decode (`+1.42 ms`)、Qwen3.6 Prefill (`+22.8 ms`)。
+- **Prefill 路径（`M > 4`, AMX-INT8 BRGEMM）**：
+  - 精确剖析 `gemm_int4.cpp` 内 `unpack_int4_to_int8`、分组 `uint8` 激活量化、`kInt4W4A8KBlock` 分块与 `parallel_2d` 线程切分的时间占比。
+  - 优化 `N`/`K` 非 128 对齐（如 `K=1056`）与大 `N`（`17408×5120`）场景的解包指令流、L2 B-panel 复用与写回带宽，拉近与理论 AMX-INT8 算力/带宽上限的差距。
+- **Decode 路径（`M = 1..4`, AVX-512 VNNI `small_m`）**：
+  - 针对 `M=3`（Qwen3.8 Decode 核心 batch）剖析 `tinygemm_kernel_int4_w4a8_small_m` 的内存带宽利用率与指令发射瓶颈（`unpack` / `mulhrs` / `dpbusd` 比例、prefetch 距离、`N` 维切分粒度与尾块处理），目标将 Qwen3.8 Decode Dense GEMM 从 `33.6 ms` 压向 `25 ms` Projection 线。
+
+### P0-2：INT4 MoE（`fused_experts_cpu`）Prefill 专项优化（Gemma-4）
+- **覆盖收益**：Gemma-4 Prefill 第一大 Gap（`+803.3 ms`）及随之消除的 TP0/TP1 不均衡通信等待（`~150 ms`）。
+- **重点排查与优化**：
+  - 定位 `gemma-4-26B-A4B` TP=2（`E=128, topk=8, N=352, K=2816, gelu`）慢于 Projection 2× 而 Qwen3.6 快于 Projection 的根因：核查 `N=352`（`NB=11`）在 `parallel_2d` / `loop_2d` 下的负载切分、`gelu` 融合激活开销、per-expert 真实 `m_size` 分布下 AMX vs small-M 切换阈值（`M > 8`）与重复解包开销。
+  - 排查 TP0 vs TP1 高达 `188 ms` 耗时差异的来源（NUMA 内存绑定、OpenMP 线程亲和性或跨 Socket 干扰）。
+
+### P0-3：GDN Prefill & Decode 内核优化
+- **覆盖收益**：Qwen3.8-27B Prefill (`+90.0 ms`) & Decode (`+2.81 ms`)、Qwen3.6-35B-A3B Prefill (`+33.8 ms`，优化后即可将 Qwen3.6 TTFT 推过 ≥ 80% 达标线)。
+- **重点方向**：优化 `chunk_gated_delta_rule_cpu` 在 `Hv=24/16, D=128, T=2048` 下的 AMX/向量化并行度与中间态访存，以及 `bs=3` Decode recurrent update 的线程调度与内存带宽效率。
+
+### P0-4：Gemma-4 高性价比快赢项（Low-Hanging Fruit）
+- **`decode_attention_cpu — SWA`**（Decode **`+3.10 ms`**，Gemma-4 TPOT 达 90% 的决定性单点）：针对 `head_dim=256` + `sliding_window=1024` 排查向量化/分块与 KV cache 访存效率。
+- **`gelu_tanh_and_mul_cpu`**（Prefill **`+55.6 ms`**，慢 22×）：排查是否落入未向量化或多线程开销过大的路径，补齐 AVX-512 向量化与合理线程切分。
+- **`extend_attention_cpu — Global`**（Prefill **`+96.0 ms`**）：针对 `global_head_dim=512, num_kv_heads=1` 排查 GQA 8:1 与大 `head_dim` 下的分块与计算效率。
+- **`weight_packed_linear` Router GEMM**（Decode **`+0.73 ms`**，慢 9×）：针对极小 `N=128, K=2816, M=1..4` 消除多余的线程同步或低效切分。
+
+### P1：Communication、Runtime Overhead 与 Pending 模型跟进
+- **通信与框架开销**：在消除 TP 算子耗时不均后，进一步评估 `shm_allreduce` / `shm_allreduce_gemma_norm_cpu`（Qwen3.8 Prefill `+98 ms`、Gemma-4 Decode `+1.9 ms`）以及 Qwen3.8 Decode 的 `Compiled-region gaps` (`+2.27 ms`) 与 `Small ops` (`+1.82 ms`)。
+- **Pending 模型补齐**：待 Granite 实测以及 Nemotron / Ministral 合入上游后，按同一口径补齐 KPI 状态、Profiling 拆解与新增 Hotspot 算子（如 Mamba2）。
