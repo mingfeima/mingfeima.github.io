@@ -101,4 +101,4 @@
 
 | # | 阶段 | PR | Branch | 改动内容与实测收益 | 状态 |
 |---:|---|---|---|---|---|
-| 1 | Step 1 | [sgl-kernel-xpu#683](https://github.com/sgl-project/sgl-kernel-xpu/pull/683) | `ci/optimize-slow-tests` | `conftest.py` 条件清缓存 + 优化 `test_flash_mla_decode`、`test_moe_align`、`test_topk_transform`、`test_sampling`。B60 本机实测：`test_sampling` `97.39s -> 15.77s`（6.2x），`test_moe_align` `19.14s`（零 Triton JIT，对比 CI 179s），`test_activation` `46.23s -> 36.20s`（-22%）。 | Open (CI running) |
+| 1 | Step 1 | [sgl-kernel-xpu#683](https://github.com/sgl-project/sgl-kernel-xpu/pull/683) | `ci/optimize-slow-tests` | `conftest.py` 条件清缓存 + 优化 `test_flash_mla_decode`、`test_moe_align`、`test_topk_transform`、`test_sampling`。**CI 实测（`run 51923910462`）**：单测 **`60.6m → 38.4m`（-22.1m / -36.6%，1.58×）**，113/113 全绿零 OOM（`test_flash_mla_decode` `563s→25s` 22.5×、`test_moe_gemm` `727s→478s` 1.52×、`test_flash_attention` `521s→284s` 1.83×、`test_moe_align` `179s→31s` 5.77×、`test_topk_transform` `155s→55s` 2.82×、`test_sampling` `104s→23s` 4.52×）。 | CI Passed (Open) |
