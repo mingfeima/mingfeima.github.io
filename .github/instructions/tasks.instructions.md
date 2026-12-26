@@ -11,3 +11,4 @@ applyTo: "tasks/**/*.md"
 - **H1 Title**: English only, formatted as `# [<Platform>] <Target>: <Action>`.
   - `<Platform>`: `CPU`, `XPU`, or `CPU/XPU`.
   - Keep titles concise; put specific function/kernel symbol names in the body text rather than the H1 title.
+- **Body Language**: No mandatory language requirement; follow the language specified by the user for each task.
