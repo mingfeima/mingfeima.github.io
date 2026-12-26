@@ -1,4 +1,4 @@
-# sgl-kernel-xpu SYCL Kernel Refactoring, AOT Size Reduction & Performance Optimization
+# [XPU] sgl-kernel-xpu: SYCL Refactoring, AOT Size & Performance
 
 Systematic SYCL kernel refactoring and optimization across [sgl-project/sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) (Intel XPU Xe2 / Xe3P), targeting three core goals:
 

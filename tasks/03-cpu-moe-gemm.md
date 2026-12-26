@@ -1,4 +1,4 @@
-# Xeon CPU MoE & GEMM 算子优化
+# [CPU] MoE & GEMM: AMX/AVX-512 Kernel Optimization
 
 在 Intel Xeon AMX/AVX-512 CPU 上针对 SGLang 的 MoE 与量化 GEMM 算子实施一系列系统级与微架构级优化，涵盖 **MXFP4 W4A8 INT8 快路径**、**线程局部 `Workspace` 复用**、**Stage-1 激活融合与 `ic0` 移除**、**累加缓冲栈上化与 INT4 K-loop 合并**、**L2 B-Cache Block Budget 调优与 `loop_2d` 统一**，以及 **自适应 `parallel_2d` 调度与 3D INT4 逐 Expert 打包**，在 Decode 小 batch 与 Prefill 大 batch 场景下均取得显著加速。
 

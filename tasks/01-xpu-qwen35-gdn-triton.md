@@ -1,4 +1,4 @@
-# Qwen3.5 GDN Triton Kernel Optimization
+# [XPU] Qwen3.5 GDN: Triton Kernel Optimization
 
 Optimize the Qwen3.5 Gated Delta Net (GDN) Triton kernels on Intel XPU, using
 the B60 performance gap against NVIDIA L20 as the main investigation target.

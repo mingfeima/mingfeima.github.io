@@ -1,4 +1,4 @@
-# GLM-5-Next Xeon CPU and Intel XPU Kernel Optimization
+# [CPU/XPU] GLM-5-Next: Model Bring-up & Kernel Optimization
 
 Bring up and optimize GLM-5-Next (GLM-5.3-Flash) on SGLang's Intel Xeon (AMX
 CPU) and Intel XPU backends, closing functional gaps and key kernel/fusion

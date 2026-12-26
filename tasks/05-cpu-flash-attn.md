@@ -1,4 +1,4 @@
-# Xeon CPU FlashAttention (`flash_attn_varlen_func`) API 对齐与算子优化
+# [CPU] FlashAttention: FA2/FA3 API Alignment & AMX Optimization
 
 在 Intel Xeon AMX/AVX-512 CPU 上针对 SGLang 的 `flash_attn_varlen_func` 算子完成 **Tri Dao FA2/FA3 接口与右下角 causal mask 对齐**、**版权声明清理**、**UT 覆盖补齐**，以及 **多阶段系统级与微架构优化**（自适应 L1/L2 Tiling、`cpu::Workspace` 复用缓冲、代价模型驱动全局 K/V 预打包 + GQA KV-Head 复用、`BLOCK_N=512/1024` 调优、Softmax 解耦 + 4 路 AVX-512 `vscalefps` `exp2` + Causal `valid_n` 剪枝、KV/BRGEMM/D/Dv 全链路 16 对齐、Split-KV + 预打包、Causal Zigzag 首尾配对调度、Varlen FLOP 加权静态划分 `parallel_for_cost`、Strided Q 紧凑打包 `q_buf`），在原始 15 个真实模型用例上取得整体 **3.30x** 几何平均加速（最高 **5.27x**），在新增 2 个短 Q / 长 KV 用例上取得 **1.61x+** Split-KV 加速，**全部 17/17 用例超越 PyTorch CPU SDPA（`1.30x–16.08x`）**。
 
