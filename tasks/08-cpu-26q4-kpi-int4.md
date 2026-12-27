@@ -155,3 +155,46 @@
 ### P1：Communication、Runtime Overhead 与 Pending 模型跟进
 - **通信与框架开销**：在消除 TP 算子耗时不均后，进一步评估 `shm_allreduce` / `shm_allreduce_gemma_norm_cpu`（Qwen3.8 Prefill `+98 ms`、Gemma-4 Decode `+1.9 ms`）以及 Qwen3.8 Decode 的 `Compiled-region gaps` (`+2.27 ms`) 与 `Small ops` (`+1.82 ms`)。
 - **Pending 模型补齐**：待 Granite 实测以及 Nemotron / Ministral 合入上游后，按同一口径补齐 KPI 状态、Profiling 拆解与新增 Hotspot 算子（如 Mamba2）。
+
+---
+
+## 5. 优化进展记录
+
+### 5.1 P0-1：INT4 Dense GEMM（`int4_scaled_mm_cpu` / `gemm_int4.cpp`）
+
+- **PR**：[`sgl-project/sglang#62121`](https://github.com/sgl-project/sglang/pull/62121)（branch `opt/int4_scaled_mm`）
+- **改动文件**：`python/sglang/kernels/aot/csrc/cpu/gemm_int4.cpp`、`python/sglang/kernels/aot/csrc/cpu/vec.h`
+
+#### (1) 优化内容
+
+1. **Prefill 线程切分与 Epilogue 融合（AMX-INT8 BRGEMM 路径）**：
+   - 将 `parallel_2d` 权重由 `(m_scale=0, n_scale=1)` 调整为 **`(m_scale=1, n_scale=2)`**，消除 `NB` 整除线程数时退化为 `1×NTH` 导致的 40× `A` 读放大问题，同时避免 `n_scale=0` 在大 `N` 下过度切分 `M` 引发重复解包。
+   - 合并 `accum_int4_w4a8_C_row` 与 `finalize_int4_w4a8_C_row` 为统一的 tile 级模板 `accum_int4_w4a8_C_tile<out_t, first_kb, last_kb, has_bias>`，将 `Bcomp`/`Bs`/`bias` 加载外提到 32 行循环外，并融合最后一个 `kb` 的写回（`KB=1` 时完全跳过 `Ctmp`），`moe_int4.cpp` 同步受益。
+2. **激活量化指令流精简（`vec.h`）**：
+   - 优化 `quantize_row_uint8_asym_avx512`：以单条 `_mm512_cvt_roundps_epi32` 替代 `_mm512_roundscale_ps` + `_mm512_cvtps_epi32`，改用直接 256-bit load / 128-bit store 省去 `vextracti32x8` 与 `vinserti128`（`gemm_int4`/`moe_int4`/`gemm_fp4`/`moe_fp4` 共用）。
+3. **Decode 双 Panel 2N 微内核与预取（`M = 1..4` AVX-512 VNNI 路径）**：
+   - 新增 64 列双 panel `tinygemm_kernel_nn_2n`（将 `A` 广播减半、DRAM MLP 翻倍），配合下一 group `Bmeta` 预取与跨 panel `B` 预取；统一命名（`tinygemm_kernel_nn` / `tinygemm_kernel_nn_2n` / `int4_scaled_mm_kernel_impl`）对齐 `gemm_fp4.cpp` / `gemm_fp8.cpp`。
+4. **实验排除项（记录以防重复踩坑）**：
+   - `kb`-outer / `mb`-inner L1d 分块在大 `K`（如 `8704`）上每次跨 68 页，打穿 64-entry L1 DTLB 导致 BRGEMM 退化 ~2.8×；保持 `loop_2d`（`mb` 外层）最优。
+   - 用 `vpsllw` + `vpternlogd` 替换 `cvt_int4_to_int8_vnni4` 的 `vpunpck/vpack` 会把 Port 5 指令全部压到 Port 0 与 `vpmulhrsw`/`vpdpbusd` 争用，导致 Decode 退化 10%–17%；保留原 Port 0/5 平衡序列最优。
+   - 更大 BRGEMM tile（`64×32` / `32×64`）与大 stride `A` 打包留待后续弃用 `cpublas::brgemm`、改用 AMX intrinsics 时一并实现。
+
+#### (2) 实测性能数据（Xeon 40 Threads, `taskset -c 0-39`, median ms）
+
+**模型级 Dense GEMM 汇总（TP=2, L3-hot microbench，严格保持与 `M=1` bit-exact）**：
+
+| 阶段 | 模型 (INT4) | `int8` 参考 | Baseline (`main`) | **Optimized (`#62121`)** | Speedup / 收益 |
+|---|---|---:|---:|---:|---:|
+| **Prefill `1×2048`** | **Qwen3.8-27B** (`g128`) | 1336.83 ms | 1488.16 ms | **1381.64 ms** | **1.077× (`-106.52 ms`)** |
+| | **gemma-4-26B-A4B** (`g32`) | 164.30 ms | 166.75 ms | **163.27 ms** | **1.021× (`-3.48 ms`，快于 `int8`)** |
+| | **Qwen3.6-35B-A3B** (`g128`) | 141.57 ms | 176.43 ms | **139.97 ms** | **1.260× (`-36.46 ms`，快于 `int8`)** |
+| **Decode `bs=3`** | **Qwen3.8-27B** (`g128`) | 14.28 ms | 18.49 ms | **17.32 ms** | **1.068× (`-1.17 ms`)** |
+| | **gemma-4-26B-A4B** (`g32`) | 3.05 ms | 2.74 ms | **2.61 ms** | **1.052× (`-0.13 ms`)** |
+| | **Qwen3.6-35B-A3B** (`g128`) | 3.85 ms | 2.86 ms | **2.80 ms** | **1.020× (`-0.06 ms`)** |
+| **Decode `bs=4`** | **Qwen3.8-27B** (`g128`) | 14.93 ms | 21.04 ms | **19.88 ms** | **1.058× (`-1.16 ms`)** |
+| | **gemma-4-26B-A4B** (`g32`) | 3.09 ms | 2.98 ms | **2.91 ms** | **1.027× (`-0.08 ms`)** |
+| | **Qwen3.6-35B-A3B** (`g128`) | 3.88 ms | 3.11 ms | **3.00 ms** | **1.038× (`-0.11 ms`)** |
+
+**代表性单 Shape 收益**：
+- Prefill：`gemma4 2112×2816 @ M=512` `0.668 → 0.365 ms`（**1.83×**）；`qwen3.6 6144×2048 @ M=2048` `3.166 → 2.104 ms`（**1.50×**）；`qwen3.8 5120×3072 @ M=2048` `2.553 → 2.056 ms`（**1.24×**）；`qwen3.8 5120×8704 @ M=2048` `5.747 → 4.870 ms`（**1.18×**）。
+- Cold-DRAM Decode `bs=3`（Qwen3.8-27B TP=2，每 shape > 1.8 GB 击穿 1.3 GiB L3）：`24.40 ms` (`264.8 GB/s`) → **`23.84 ms` (`271.0 GB/s`)**，其中 `17408×5120` 达 **`295.4 GB/s`**（`int8` 313 GB/s 上限的 **94.4%**），已进入 `25.03 ms` Projection 线以内。
