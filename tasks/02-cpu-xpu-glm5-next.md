@@ -85,8 +85,8 @@ kernels.
 | **NoPE MLA (`qk_rope_head_dim=0, d_nope=256, d_v=256`)** | FlashMLA / FA3 / TRT-LLM | Needs validation/adaptation in `flash_mla_prefill` / `flash_mla_decode` / `flash_mla_sparse_fwd` | Needs validation/adaptation in `intel_amx_backend` |
 | **DSA Indexer (base: `mqa_logits`, `paged_mqa_logits`, `store_index_k_cache`, `head_gate`, `fast_topk`)** | DeepGEMM / CUDA JIT / Triton | Has `sgl_fp8_mqa_logits` & `sgl_fp8_paged_mqa_logits`; lacks `fused_store_index_k_cache` and needs `fast_topk_transform_fused` check | **Missing**: entire `DSAIndexer` has no CPU backend |
 | **DSA KPool (compress write, tail scatter, metadata fusion, fused top-k)** | Triton / CUDA | `DSAIndexerKPool` does not wire XPU MQA logits; KPool Triton/SYCL ops & decode gather (`TOPK % 16 == 0` assert) need fixes | **Missing**: no CPU KPool indexer or compress-write kernels |
-| **DSA Sparse Attention** | `flash_mla_sparse` / FA3 / TRT-LLM | Dense `flash_mla_prefill` + gather-copy `flash_mla_decode` (sparse `flash_mla_sparse_fwd` only wired for HiSparse) | **Missing**: no `flash_mla_sparse_fwd_cpu` |
-| **FP8 KV dequant (`dequantize_k_cache_paged_dsa`)** | Triton | Missing | Missing |
+| **DSA Sparse Attention** | `flash_mla_sparse` / FA3 / TRT-LLM | Dense `flash_mla_prefill` + gather-copy `flash_mla_decode` (sparse `flash_mla_sparse_fwd` only wired for HiSparse) | **PR Open**: `flash_mla_sparse_fwd_cpu` (AMX/AVX-512, BF16 + online FP8 dequant, NoPE MLA & DSV3.2/V4.1) ([PR #62400](https://github.com/sgl-project/sglang/pull/62400)) |
+| **FP8 KV dequant (`dequantize_k_cache_paged_dsa`)** | Triton | Missing | **PR Open**: `dequantize_k_cache_paged_dsa_cpu` (bit-exact AVX-512, 2D/3D/4D + `paged_layout`, wired in `dequant_k_cache.py`) ([PR #62400](https://github.com/sgl-project/sglang/pull/62400)) |
 
 ## Work Items
 
@@ -138,13 +138,13 @@ kernels.
 ### P1: Core Performance Kernels
 
 1. **Native Sparse MLA Attention (Prefill + Decode)**:
-   - **Xeon CPU**: Implement AMX `flash_mla_sparse_fwd_cpu` indexing directly into paged KV cache via `topk_indices` (`page_table_1`), supporting `qk_rope_head_dim=0` and `d_v=256`.
+   - **Xeon CPU**: Implement AMX `flash_mla_sparse_fwd_cpu` indexing directly into paged KV cache via `topk_indices` (`page_table_1`), supporting `qk_rope_head_dim=0` and `d_v=256` (**PR Open**: [PR #62400](https://github.com/sgl-project/sglang/pull/62400)).
    - **Intel XPU**: Replace `_forward_intel_xpu_sparse_decode`'s PyTorch gather-copy + `flash_mla_decode` and `_forward_intel_xpu_dense_prefill` with native `flash_mla_sparse_fwd` for both prefill and decode (with KPool tail support).
 2. **DSA Indexer & KPool Kernel Fusion**:
    - **Intel XPU**: Implement SYCL `fused_store_index_k_cache`, verify/implement `fast_topk_v2` / `fast_topk_transform(_ragged)_fused`, and optimize KPool Triton/SYCL kernels (`kpool_softmax_rotate_write_cache`, `kpool_assemble_softmax_rotate_write_cache`, `kpool_write_tail_and_maybe_compress`, KPool metadata fusion).
    - **Xeon CPU**: Fuse `k_norm + quant + store` and `topk + page_table transform` in C++/AVX-512; implement native CPU KPool compress write and fused top-k mapping.
 3. **FP8 KV Cache Dequantization (if FP8 KV is enabled)**:
-   - Implement `dequantize_k_cache_paged_dsa` (or fuse online dequantization directly inside sparse MLA kernels) on both XPU and Xeon CPU.
+   - Implement `dequantize_k_cache_paged_dsa` (or fuse online dequantization directly inside sparse MLA kernels) on both XPU and Xeon CPU (Xeon: **PR Open** in [PR #62400](https://github.com/sgl-project/sglang/pull/62400)).
 4. **Shared Expert Fusion into Routed MoE (`E=288 -> 289, topk=8 -> 9`)**:
    - Enable `num_fused_shared_experts=1` in `biased_grouped_topk_cpu` (Xeon: **Done** in [PR #60438](https://github.com/sgl-project/sglang/pull/60438)) and `topk_sigmoid` (XPU), verify `swiglu_limit=10.0` compatibility, and relax `Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason` for Xeon/XPU.
 
@@ -180,12 +180,16 @@ kernels.
 | `[4/N]` | [sglang#60044](https://github.com/sgl-project/sglang/pull/60044) | mHC CPU kernels (`pre`, `post`, `fused_post_pre`, DSV4.1 split ops) | Merged | `N=4` specialized, `cpu::Workspace`, `PackedWeightCache` (first BF16 call prepack), AMX-BF16x2 BRGEMM (`S>=128`), AVX-512 4-token tiling, Split-K/Split-H decode, `torch.compile(fullgraph=True)`. Xeon 40T (`H=4096`): `mhc_pre_cpu` 14.0x–165.8x vs eager (`30.4 us` @ `S=1`, `386.9 us` @ `S=1K`, `1404.4 us` @ `S=4K`); `mhc_post_cpu` 10.5x–303.2x (`5.9 us` @ `S=1`, `105.9 us` @ `S=1K`); `mhc_fused_post_pre_cpu` 1.06x–1.59x vs unfused & 15.1x–173.4x vs eager (`33.9 us` @ `S=1`, `61.5 us` @ `S=20`, `2807.3 us` @ `S=4K`) |
 | `[5/N]` | [sglang#60096](https://github.com/sgl-project/sglang/pull/60096) | KDA prefill (`chunk_kda_cpu`), FP32 `causal_conv1d`, and GDN/KDA prefill optimization | Merged | Native AMX/AVX-512 `chunk_kda_cpu` (`BC=16` sub-chunked BRGEMM, `kMaxDiagSpan=76`, `B_f32` recurrence, `d_sub` reuse, FP32 `solve_tril`, fused & wave-tiled + `Dv`-split, optional in-place `out`), unified 4-BRGEMM GDN/KDA inter-chunk (`[w; qg] @ S`), fused GDN intra (`[q; k] @ k^T`, `apply_beta_pack_vnni2`, L1d buffers, thread-aligned `wave_chunks`), FP32 `causal_conv1d` weights + `KDAAttnBackend` prefill wiring. Xeon 40T (`libtcmalloc`, BF16): `chunk_kda_cpu` up to **3.09 TFLOP/s** (`3.56 ms` @ `T=1K`, `30.36 ms` @ `T=8K` on GLM-5.3-Flash TP1); `chunk_gated_delta_rule_cpu` **1.48x geomean** vs `main` across 28 Qwen3.5 TP1–TP8 shapes (up to **4.12 TFLOP/s** / **2.25x** on TP4/TP8) |
 | `[6/N]` | [sglang#60438](https://github.com/sgl-project/sglang/pull/60438) | Arbitrary `num_experts` (`E=288`) & CPU MoE top-k kernel optimization | Merged | Removed `switch(num_experts)` template dispatch across `topk_sigmoid_cpu`, `topk_softmax_cpu`, `grouped_topk_cpu`, and `biased_grouped_topk_cpu` (arbitrary `E` incl. `E=288` with FP32 `correction_bias` & fused shared expert, strided rows, `M=0`), `DISPATCH_STACK_SIZE` (`256/512/1024` + `std::vector` fallback), `num_groups==1` fast path, AVX-512 threshold-filtered `SmallTopK` & single-pass `sigmoid_with_bias` / `group_top2_sum` / `group_max`, `parallel_for` `threshold` to skip OpenMP fork/join on small `M`, and register-tiled AVX-512 `tinygemm_kernel_nt` in `fused_moe_router_cpu`. Xeon 40T: `biased_grouped_topk_cpu` (GLM-5-Next `E=288, G=1, k=8`) **2.01x** @ `M=8` (`9.61 us`) & **1.53x** @ `M=4K` (`70.96 us`); `topk_sigmoid_cpu` up to **2.43x** @ `M=8`; `fused_moe_router_cpu` **2.27x–3.04x** @ `M=1K` |
+| `[7/N]` | [sglang#62400](https://github.com/sgl-project/sglang/pull/62400) | CPU sparse MLA (`flash_mla_sparse_fwd_cpu`) & paged FP8 DSA KV dequant (`dequantize_k_cache_paged_dsa_cpu`) | Open | AMX/AVX-512 `flash_mla_sparse_fwd_cpu` (unified prefill/decode, load-once pack-twice VNNI-2, adaptive `BLOCK_N` in `{512, 256, 64}`, 1-stage vs 2-stage Split-KV via `cpu::Workspace`, NoPE MLA `d_v=256` & DSV3.2/V4.1 `attn_sink`/`topk_length`, BF16 + fused online FP8 dequant) and AVX-512 `dequantize_k_cache_paged_dsa_cpu` (reusing `vec_pack.h` `mm512_load_vec` bit-exact FP8→BF16, 2D/3D/4D + non-packed `paged_layout` via offset lambda, `parallel_for(n, threshold, f)` overload, wired in `dequant_k_cache.py`). Xeon 40T (`libtcmalloc`, random gather): `dequantize_k_cache_paged_dsa_cpu` **23.2x–55.7x** vs PyTorch native (`8.72 us` @ `T=128` 256+0, `121.6 us` / **419.3 GB/s** @ `T=32K` 512+0, `136.6 us` / **434.6 GB/s** @ `T=32K` 512+64) |
 
 ### Next Steps (Xeon CPU — Kernel-First Execution Order)
 
-All `[1/N]`–`[6/N]` PRs are merged, covering KDA prefill/decode/verify/o_norm, mHC (single-layer + cross-layer fusion), Clamped SwiGLU, and arbitrary-`E` MoE top-k routing. Remaining Xeon CPU work will follow a **kernel-first, then end-to-end adaptation** order:
+`[1/N]`–`[6/N]` are merged and `[7/N]` (`flash_mla_sparse_fwd_cpu` + `dequantize_k_cache_paged_dsa_cpu`) is open in [sglang#62400](https://github.com/sgl-project/sglang/pull/62400). Remaining Xeon CPU work will continue in a **kernel-first, then end-to-end adaptation** order:
 
-1. **Phase 1 — Key CPU Kernels (`[7/N]`+)**:
+1. **Phase 1 — Key CPU Kernels (`[8/N]`+)**:
+   - **Native Sparse MLA** (**PR Open**: [sglang#62400](https://github.com/sgl-project/sglang/pull/62400)):
+     - [x] `flash_mla_sparse_fwd_cpu` — AMX sparse MLA forward (prefill & decode) gathering directly from paged KV cache via top-k `indices`, supporting NoPE MLA (`qk_rope_head_dim=0`, `qk_nope_head_dim=256`, `v_head_dim=256`).
+     - [x] `dequantize_k_cache_paged_dsa_cpu` — Paged FP8 DSA KV cache dequantization (plus fused online dequant inside `flash_mla_sparse_fwd_cpu` when FP8 KV is enabled).
    - **DSA Indexer & KPool**:
      - `fp8_mqa_logits_cpu` — Prefill/extend indexer MQA logits over FP8 `q` and contiguous FP8 `k` (+ scales) with per-head weights.
      - `fp8_paged_mqa_logits_cpu` — Decode indexer MQA logits over FP8 `q` and paged FP8 index K cache via `block_table`.
@@ -193,9 +197,6 @@ All `[1/N]`–`[6/N]` PRs are merged, covering KDA prefill/decode/verify/o_norm,
      - `fast_topk_transform_fused_cpu` / `fast_topk_transform_ragged_fused_cpu` — Fused top-k selection + `page_table` / ragged offset index translation.
      - `fused_store_index_k_cache_cpu` — Fused FP8 quantization and scatter-write of indexer keys into the paged index K cache.
      - `kpool_softmax_rotate_write_cache_cpu` / `kpool_assemble_softmax_rotate_write_cache_cpu` / `kpool_write_tail_and_maybe_compress_cpu` / `scatter_kpool_tail_updates_cpu` — KPool compression (softmax-weighted pool reduction + Hadamard rotation + FP8 quantize/write) and tail buffer updates (`index_kpool > 1`).
-   - **Native Sparse MLA**:
-     - `flash_mla_sparse_fwd_cpu` — AMX sparse MLA forward (prefill & decode) gathering directly from paged KV cache via top-k `indices`, supporting NoPE MLA (`qk_rope_head_dim=0`, `qk_nope_head_dim=256`, `v_head_dim=256`).
-     - `dequantize_k_cache_paged_dsa_cpu` — Paged FP8 DSA KV cache dequantization (or fused online dequant inside `flash_mla_sparse_fwd_cpu` when FP8 KV is enabled).
    - **KDA 3-in-1 Fused Decode**:
      - `kda_fused_decode_cpu` — Fused `causal_conv1d_update` + KDA recurrent state update + `o_norm(sigmoid)` in a single pass to avoid L3/DDR round-trips during decode.
 2. **Phase 2 — End-to-End Model Adaptation & Verification**:
