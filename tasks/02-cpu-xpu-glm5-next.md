@@ -79,7 +79,7 @@ kernels.
 | **mHC single-layer `hc_pre` (incl. Sinkhorn-20 + fused `out_norm`) & `hc_post`** | TileLang | **Missing** (falls back to eager PyTorch `_mhc_pre_torch` / `_mhc_post_torch`) | **Done**: `mhc_pre_cpu` / `mhc_post_cpu` + DSV4.1 split ops ([PR #60044](https://github.com/sgl-project/sglang/pull/60044)) |
 | **mHC cross-layer `hc_ffn_post_pre` fusion** | TileLang | Missing | **Done**: `mhc_fused_post_pre_cpu` with AMX-BF16x2 + `cpu::Workspace` ([PR #60044](https://github.com/sgl-project/sglang/pull/60044)) |
 | **Clamped SwiGLU (`silu_and_mul_clamp`, `limit=10.0`)** | CUDA JIT | `sgl_kernel.silu_and_mul_clamp` exists | **Done**: `silu_and_mul_clamp_cpu` ([PR #54950](https://github.com/sgl-project/sglang/pull/54950)) |
-| **FP8 MoE with `swiglu_limit=10.0`** | Cutlass / Triton / DeepGEMM | `fused_experts` passes `swiglu_limit` (needs verification) | **Bug/Missing**: `fp8.py` passes `limit=None` to `fused_experts_cpu` |
+| **FP8 MoE with `swiglu_limit=10.0`** | Cutlass / Triton / DeepGEMM | `fused_experts` passes `swiglu_limit` (needs verification) | **Wired (needs verification)**: `fp8.py` passes `swiglu_limit` to `fused_experts_cpu` (clamp supported in `moe_fp8.cpp`) |
 | **MoE Router (`E=288`, `topk=8`, sigmoid, fp32 bias)** | JIT / FlashInfer | **Fallback to PyTorch**: `topk_sigmoid` caps `E<=256`; `moe_fused_gate` requires `is_power_of_two(E)` | **Done**: arbitrary `num_experts` (`E=288`, FP32 bias, fused shared expert) + AVX-512 small top-k & `num_groups==1` fast path in `biased_grouped_topk_cpu` / `topk_sigmoid_cpu` ([PR #60438](https://github.com/sgl-project/sglang/pull/60438)) |
 | **Shared expert fused into routed MoE (`288 -> 289`)** | SM80+ | Blocked by `shared_experts_fusion_disable_reason` (non-CUDA only allows HIP gfx950) | Blocked by `shared_experts_fusion_disable_reason` |
 | **NoPE MLA (`qk_rope_head_dim=0, d_nope=256, d_v=256`)** | FlashMLA / FA3 / TRT-LLM | Needs validation/adaptation in `flash_mla_prefill` / `flash_mla_decode` / `flash_mla_sparse_fwd` | Needs validation/adaptation in `intel_amx_backend` |
@@ -93,30 +93,30 @@ kernels.
 ### P0: Functional Bring-Up & Eliminating Eager PyTorch Fallbacks
 
 #### 1. KDA Linear Attention Plumbing & Base Kernels
-- **Xeon CPU**:
-  - Extend `fused_rmsnorm_gated_cpu` in `sgl-kernel` and remove the `assert self.activation == "silu"` restriction in `fused_norm_gate.py` to support `activation="sigmoid"`.
-  - Wire existing `causal_conv1d_fn_cpu` into `kda_backend.py` for prefill (matching `gdn_backend.py`).
-  - Implement `chunk_kda_cpu` (extending `chunk_gated_delta_rule_cpu`) with per-dim decay gate `g`, `A_log`/`dt_bias`, and `lower_bound`.
-  - Extend `fused_sigmoid_gating_delta_rule_update_cpu` to support `is_kda=True` and `lower_bound` for decode and MTP target verify.
+- **Xeon CPU** (**Done**):
+  - [x] Extend `fused_rmsnorm_gated_cpu` in `sgl-kernel` and remove the `assert self.activation == "silu"` restriction in `fused_norm_gate.py` to support `activation="sigmoid"` ([PR #54917](https://github.com/sgl-project/sglang/pull/54917)).
+  - [x] Wire existing `causal_conv1d_fn_cpu` into `kda_backend.py` for prefill (matching `gdn_backend.py`) ([PR #60096](https://github.com/sgl-project/sglang/pull/60096)).
+  - [x] Implement `chunk_kda_cpu` (extending `chunk_gated_delta_rule_cpu`) with per-dim decay gate `g`, `A_log`/`dt_bias`, and `lower_bound` ([PR #60096](https://github.com/sgl-project/sglang/pull/60096)).
+  - [x] Extend `fused_sigmoid_gating_delta_rule_update_cpu` to support `is_kda=True` and `lower_bound` for decode and MTP target verify ([PR #54628](https://github.com/sgl-project/sglang/pull/54628)).
 - **Intel XPU**:
   - Wire existing `causal_conv1d_fn_xpu` and `causal_conv1d_update_xpu_dispatch` into `kda_backend.py`.
   - Wire `hardware_backend/xpu/kernels/fla/fused_sigmoid_gating_recurrent.py` into `kda_triton.py` so XPU decode/verify uses the XPU-tuned KDA kernel instead of generic Triton.
   - Validate Triton `chunk_kda` on XPU with `lower_bound` (and plan XPU-tuned FLA/SYCL prefill path).
 
 #### 2. Clamped SwiGLU (`swiglu_limit=10.0`) & MoE Router (`E=288`)
-- **Xeon CPU**:
-  - Implement `silu_and_mul_clamp_cpu` and dispatch to it in `silu_and_mul_clamp.py` (used by dense MLPs, shared experts, and vision MLPs).
-  - Fix `fp8.py` to pass `moe_runner_config.swiglu_limit` (instead of `None`) to `fused_experts_cpu`, and ensure the FP8 path inside `fused_experts_cpu` applies the clamp.
-  - Verify `biased_grouped_topk_cpu` with `E=288`, `n_group=1`, `topk_group=1`, `topk=8`, and FP32 `correction_bias`.
+- **Xeon CPU** (**Done**, FP8 clamp E2E verification pending):
+  - [x] Implement `silu_and_mul_clamp_cpu` and dispatch to it in `silu_and_mul_clamp.py` (used by dense MLPs, shared experts, and vision MLPs) ([PR #54950](https://github.com/sgl-project/sglang/pull/54950)).
+  - [x] `fp8.py` passes `moe_runner_config.swiglu_limit` to `fused_experts_cpu` and `moe_fp8.cpp` supports clamp (needs end-to-end numerical verification).
+  - [x] Support & verify `biased_grouped_topk_cpu` with `E=288`, `n_group=1`, `topk_group=1`, `topk=8`, and FP32 `correction_bias` ([PR #60438](https://github.com/sgl-project/sglang/pull/60438)).
 - **Intel XPU**:
   - Extend XPU `topk_sigmoid` kernel and its dispatch gate in `topk.py` to support `num_experts=288` (currently capped at `<= 256`, causing fallback to PyTorch `biased_grouped_topk_impl`).
   - Verify `sgl_kernel.silu_and_mul_clamp` and XPU `fused_experts(..., swiglu_limit=10.0)` accuracy across BF16, FP8, and MXFP4 MoE paths.
 
 #### 3. Single-Layer mHC Kernels (`hc_pre` & `hc_post`)
-- **Xeon CPU**:
-  - Implement `mhc_pre_cpu` (AVX-512/AMX): fuse RMSNorm, `[S, 4H] x [4H, 24]` FP32 projection, 20-iteration Sinkhorn-Knopp, 4-stream weighted sum, and optional fused output RMSNorm (`out_norm_weight`, `out_norm_eps`).
-  - Implement `mhc_post_cpu`: fuse `post_mix * x + sum(comb_mix * residual)` in a single pass over `[S, 4, H]`.
-  - Wire both into `_mhc_pre_dispatch` / `_mhc_post_dispatch` in `mhc.py`.
+- **Xeon CPU** (**Done**):
+  - [x] Implement `mhc_pre_cpu` (AVX-512/AMX): fuse RMSNorm, `[S, 4H] x [4H, 24]` FP32 projection, 20-iteration Sinkhorn-Knopp, 4-stream weighted sum, and optional fused output RMSNorm (`out_norm_weight`, `out_norm_eps`) ([PR #60044](https://github.com/sgl-project/sglang/pull/60044)).
+  - [x] Implement `mhc_post_cpu`: fuse `post_mix * x + sum(comb_mix * residual)` in a single pass over `[S, 4, H]` ([PR #60044](https://github.com/sgl-project/sglang/pull/60044)).
+  - [x] Wire both into `_mhc_pre_dispatch` / `_mhc_post_dispatch` in `mhc.py` ([PR #60044](https://github.com/sgl-project/sglang/pull/60044)).
 - **Intel XPU**:
   - Implement SYCL (or tuned Triton) `mhc_pre_xpu` (with fused `out_norm`) and `mhc_post_xpu`, and wire them into `mhc.py`.
 
@@ -146,7 +146,7 @@ kernels.
 3. **FP8 KV Cache Dequantization (if FP8 KV is enabled)**:
    - Implement `dequantize_k_cache_paged_dsa` (or fuse online dequantization directly inside sparse MLA kernels) on both XPU and Xeon CPU.
 4. **Shared Expert Fusion into Routed MoE (`E=288 -> 289, topk=8 -> 9`)**:
-   - Enable `num_fused_shared_experts=1` in `biased_grouped_topk_cpu` (Xeon) and `topk_sigmoid` (XPU), verify `swiglu_limit=10.0` compatibility, and relax `Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason` for Xeon/XPU.
+   - Enable `num_fused_shared_experts=1` in `biased_grouped_topk_cpu` (Xeon: **Done** in [PR #60438](https://github.com/sgl-project/sglang/pull/60438)) and `topk_sigmoid` (XPU), verify `swiglu_limit=10.0` compatibility, and relax `Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason` for Xeon/XPU.
 
 ---
 
@@ -156,7 +156,7 @@ kernels.
    - **Xeon CPU**: Implement `kda_fused_decode_cpu` to keep intermediate Q/K/V and state updates in cache instead of round-tripping through L3/DDR.
    - **Intel XPU**: Implement SYCL `kda_fused_decode` (or fused Triton packed decode) for low-latency small-batch decode.
 2. **Cross-Layer mHC Fusion (`hc_ffn_post_pre`)**:
-   - Fuse the previous layer's `hc_post` with the next layer's `hc_pre` pre-norm GEMM to eliminate one full `[S, 4, H]` residual read/write per layer during small-batch decode, and enable it in `deepseek_v4_fused_mhc.py` for Xeon and XPU.
+   - Fuse the previous layer's `hc_post` with the next layer's `hc_pre` pre-norm GEMM to eliminate one full `[S, 4, H]` residual read/write per layer during small-batch decode, and enable it in `deepseek_v4_fused_mhc.py` for Xeon (**Done**: `mhc_fused_post_pre_cpu` in [PR #60044](https://github.com/sgl-project/sglang/pull/60044)) and XPU.
 3. **Small-Batch KDA Projection Check**:
    - Profile `ColumnParallelBatchedLinear` (`fused_fg_b_proj`, `torch.bmm` with `batch=2`) on Xeon AMX and XPU oneDNN for small decode batch sizes; replace with two GEMMs or a specialized small-M batched GEMM if `bmm` underperforms.
 
@@ -180,6 +180,25 @@ kernels.
 | `[4/N]` | [sglang#60044](https://github.com/sgl-project/sglang/pull/60044) | mHC CPU kernels (`pre`, `post`, `fused_post_pre`, DSV4.1 split ops) | Merged | `N=4` specialized, `cpu::Workspace`, `PackedWeightCache` (first BF16 call prepack), AMX-BF16x2 BRGEMM (`S>=128`), AVX-512 4-token tiling, Split-K/Split-H decode, `torch.compile(fullgraph=True)`. Xeon 40T (`H=4096`): `mhc_pre_cpu` 14.0x–165.8x vs eager (`30.4 us` @ `S=1`, `386.9 us` @ `S=1K`, `1404.4 us` @ `S=4K`); `mhc_post_cpu` 10.5x–303.2x (`5.9 us` @ `S=1`, `105.9 us` @ `S=1K`); `mhc_fused_post_pre_cpu` 1.06x–1.59x vs unfused & 15.1x–173.4x vs eager (`33.9 us` @ `S=1`, `61.5 us` @ `S=20`, `2807.3 us` @ `S=4K`) |
 | `[5/N]` | [sglang#60096](https://github.com/sgl-project/sglang/pull/60096) | KDA prefill (`chunk_kda_cpu`), FP32 `causal_conv1d`, and GDN/KDA prefill optimization | Merged | Native AMX/AVX-512 `chunk_kda_cpu` (`BC=16` sub-chunked BRGEMM, `kMaxDiagSpan=76`, `B_f32` recurrence, `d_sub` reuse, FP32 `solve_tril`, fused & wave-tiled + `Dv`-split, optional in-place `out`), unified 4-BRGEMM GDN/KDA inter-chunk (`[w; qg] @ S`), fused GDN intra (`[q; k] @ k^T`, `apply_beta_pack_vnni2`, L1d buffers, thread-aligned `wave_chunks`), FP32 `causal_conv1d` weights + `KDAAttnBackend` prefill wiring. Xeon 40T (`libtcmalloc`, BF16): `chunk_kda_cpu` up to **3.09 TFLOP/s** (`3.56 ms` @ `T=1K`, `30.36 ms` @ `T=8K` on GLM-5.3-Flash TP1); `chunk_gated_delta_rule_cpu` **1.48x geomean** vs `main` across 28 Qwen3.5 TP1–TP8 shapes (up to **4.12 TFLOP/s** / **2.25x** on TP4/TP8) |
 | `[6/N]` | [sglang#60438](https://github.com/sgl-project/sglang/pull/60438) | Arbitrary `num_experts` (`E=288`) & CPU MoE top-k kernel optimization | Merged | Removed `switch(num_experts)` template dispatch across `topk_sigmoid_cpu`, `topk_softmax_cpu`, `grouped_topk_cpu`, and `biased_grouped_topk_cpu` (arbitrary `E` incl. `E=288` with FP32 `correction_bias` & fused shared expert, strided rows, `M=0`), `DISPATCH_STACK_SIZE` (`256/512/1024` + `std::vector` fallback), `num_groups==1` fast path, AVX-512 threshold-filtered `SmallTopK` & single-pass `sigmoid_with_bias` / `group_top2_sum` / `group_max`, `parallel_for` `threshold` to skip OpenMP fork/join on small `M`, and register-tiled AVX-512 `tinygemm_kernel_nt` in `fused_moe_router_cpu`. Xeon 40T: `biased_grouped_topk_cpu` (GLM-5-Next `E=288, G=1, k=8`) **2.01x** @ `M=8` (`9.61 us`) & **1.53x** @ `M=4K` (`70.96 us`); `topk_sigmoid_cpu` up to **2.43x** @ `M=8`; `fused_moe_router_cpu` **2.27x–3.04x** @ `M=1K` |
+
+### Next Steps (Xeon CPU — Kernel-First Execution Order)
+
+All `[1/N]`–`[6/N]` PRs are merged, covering KDA prefill/decode/verify/o_norm, mHC (single-layer + cross-layer fusion), Clamped SwiGLU, and arbitrary-`E` MoE top-k routing. Remaining Xeon CPU work will follow a **kernel-first, then end-to-end adaptation** order:
+
+1. **Phase 1 — Key CPU Kernels (`[7/N]`+)**:
+   - **DSA Indexer & KPool kernels**:
+     - `mqa_logits_cpu` / `paged_mqa_logits_cpu` (AMX BF16/FP8).
+     - `fast_topk_v2_cpu` / `fast_topk_transform_fused_cpu` (AVX-512 fused top-k + `page_table` transform).
+     - Fused `k_norm + quant + store_index_k_cache`, plus KPool compress write, tail scatter, and top-k expansion (`index_kpool > 1`).
+   - **Native Sparse MLA (`flash_mla_sparse_cpu`)**:
+     - AMX sparse MLA indexing directly into paged KV cache via `topk_indices` (`page_table_1`), supporting NoPE MLA (`qk_rope_head_dim=0`, `qk_nope_head_dim=256`, `v_head_dim=256`), plus online/paged FP8 KV dequantization if FP8 KV is enabled.
+   - **KDA 3-in-1 Fused Decode (`kda_fused_decode_cpu`)**:
+     - Fuse `causal_conv1d_update` + KDA recurrence + `o_norm(sigmoid)` to keep Q/K/V and state updates in cache during decode.
+2. **Phase 2 — End-to-End Model Adaptation & Verification**:
+   - Wire CPU backend into `DSAAttnBackend`, `DSAIndexer`, `DSAIndexerKPool`, and adapt `intel_amx_backend` MLA paths for NoPE MLA (`qk_rope_head_dim=0`, `d_v=256`).
+   - Relax `Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason` for Xeon CPU (`E=288 -> 289`, `topk=8 -> 9`, backed by `#60438`) and verify FP8 MoE `swiglu_limit=10.0` end-to-end.
+   - Profile small-batch KDA projection (`ColumnParallelBatchedLinear` / `fused_fg_b_proj`).
+   - Run end-to-end `sgl-eval` accuracy checks (e.g. GSM8K) and layer-by-layer `perf`/`vtune` profiling on GLM-5.3-Flash.
 
 ## Deliverables
 
