@@ -1,6 +1,6 @@
 # [XPU] sgl-kernel-xpu: Repository Directory & Multi-Arch Structure Refactor
 
-针对 [sgl-project/sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu)（并与内部 Xe3P 仓库 `frameworks.ai.pytorch.sgl-kernel-xpu` 对齐）开展目录结构与 Xe2 / Xe3P 多架构组织方式的重构，核心目标如下：
+针对 [sgl-project/sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu)（并与内部 Xe3P 仓库 `frameworks.ai.pytorch.sgl-kernel-xpu` 对齐）开展目录结构与 `xe20` / `xe35` 多架构组织方式的重构（公开 RFC：[sgl-project/sgl-kernel-xpu#686](https://github.com/sgl-project/sgl-kernel-xpu/issues/686)），核心目标如下：
 
 1. **按域为主、架构下沉（Domain-First, Arch-Inside）**：结束 `src/sycl/` 下 120+ 文件平铺与 4 套 Xe2 / Xe3P 写法混用的混乱状态。
 2. **适配公开仓 + 内部 Xe3P 仓双仓演进**：让同一算子能够在“单架构实现（公开仓）”与“双架构实现（内部仓 / 后续公开仓）”之间平滑切换，避免 `torch_extension_sycl.cc` 与 CMake 的无谓冲突。
@@ -174,7 +174,15 @@ sgl-kernel-xpu/
 
 ## 每步 PR 验证清单
 
-- 同时验证 AOT（`DPCPP_SYCL_TARGET=bmg`，可用环境下加验 `cri`）与 `USE_SYCL_JIT=ON` 编译，确保头文件与 `.cpp.in` 模板路径无误。
+- 同时验证 AOT（`xe20`，可用环境下加验 `xe35`）与 `USE_SYCL_JIT=ON` 编译，确保头文件与 `.cpp.in` 模板路径无误。
 - 验证 Feature Toggle 关闭组合（`USE_MOE=OFF`、`USE_FMHA=OFF`、`USE_GDN=OFF`、`USE_MLA=OFF`、`USE_QSA=OFF`）。
 - 运行 `pre-commit run --all-files` 以及对应迁移域的 pytest 单测。
 - 与内部仓 `frameworks.ai.pytorch.sgl-kernel-xpu` 同步验证可平滑 merge/rebase。
+
+---
+
+## RFC & PR Tracker
+
+| # | 阶段 | Issue / PR | 内容 | 状态 |
+|---:|---|---|---|---|
+| 0 | RFC | [sgl-kernel-xpu#686](https://github.com/sgl-project/sgl-kernel-xpu/issues/686) | `[RFC] Restructure src/sycl/ Directory Layout and Standardize Xe20 / Xe35 Multi-Arch Organization` | Open |
