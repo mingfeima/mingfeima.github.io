@@ -198,3 +198,46 @@
 **代表性单 Shape 收益**：
 - Prefill：`gemma4 2112×2816 @ M=512` `0.668 → 0.365 ms`（**1.83×**）；`qwen3.6 6144×2048 @ M=2048` `3.166 → 2.104 ms`（**1.50×**）；`qwen3.8 5120×3072 @ M=2048` `2.553 → 2.056 ms`（**1.24×**）；`qwen3.8 5120×8704 @ M=2048` `5.747 → 4.870 ms`（**1.18×**）。
 - Cold-DRAM Decode `bs=3`（Qwen3.8-27B TP=2，每 shape > 1.8 GB 击穿 1.3 GiB L3）：`24.40 ms` (`264.8 GB/s`) → **`23.84 ms` (`271.0 GB/s`)**，其中 `17408×5120` 达 **`295.4 GB/s`**（`int8` 313 GB/s 上限的 **94.4%**），已进入 `25.03 ms` Projection 线以内。
+
+---
+
+### 5.2 P0-2：INT4 / MXFP4 MoE（`fused_experts_cpu` / `moe_int4.cpp` & `moe_fp4.cpp`）
+
+- **PR**：[`sgl-project/sglang#62369`](https://github.com/sgl-project/sglang/pull/62369)（branch `opt/int4_moe`）
+- **改动文件**：`python/sglang/kernels/aot/csrc/cpu/{gemm.h,gemm_int4.cpp,gemm_fp4.cpp,moe.h,moe.cpp,moe_int4.cpp,moe_fp4.cpp}`
+
+#### (1) 根因定位与优化内容
+
+通过逐阶段与子组件剖析，确认 `gemma-4-26B-A4B` TP=2（`E=128, topk=8, N=352, K=2816, gelu`）Prefill 慢于 `int8` ~1.94× 并非由 `gelu` 激活导致（`gelu` 与 `silu` 耗时一致），而是以下三个核心瓶颈（`MXFP4_W4A8_INT8` 同构受影响，已一并修复）：
+
+1. **Stage 2 活跃专家 `w2` 预解包复用 `B_tmp`（消除 store-to-AMX-load 停顿，最大收益）**：
+   - Stage 2 单 tile 很小（`IC = 352` 仅 `11.2 KB` / `IC = 256` 仅 `8 KB`），原循环内 AVX-512 覆写每线程 `B_tmp` 后紧接着执行 AMX `tileloadd`，因 AMX 无法从 Core Store Buffer 做转发，触发严重停顿（AMX 吞吐从 `~27 TOPS` 掉至 `~8.9 TOPS`，仅 Stage 2 `brgemm` 耗时 `3.66 ms`）。
+   - 在 `alloc_moe_scratch` 中将 M-invariant `B_tmp` 容量扩展为 `max(num_threads * btmp_per_thread, E * align(K) * N)`（512 MB 上限；Decode 不触碰多余页，RSS 零增量）。Prefill（`M * topk >= 8 * E`）在 Stage 1 结束后复用 `B_tmp`，通过 `at::parallel_for` 一次性预解包活跃 BRGEMM 专家的 `w2`，Stage 2 全程只读消费。
+2. **Stage 1 专家分组与 Compute/BW 均衡调度（`moe_build_expert_ranges` + `loop_2d_experts`）**：
+   - 原 `parallel_2d(MB, NB)` 按 `MB` 切分，在素数 `NB=11` 下造成线程空转与跨线程专家切裂（+19% 重复解包）。
+   - 新增 `moe_build_expert_ranges` + `loop_2d_experts`：Decode 小 M 零开销直通；Prefill 保持每个专家的连续块在 L2 N-chunk 内只解包一次（含尾部 `m_size ∈ [5..8]` 复用），仅对超大热点专家等分，并按 token 数降序做 LPT 蛇形折叠与相邻桶重/轻交错（重叠 compute-bound 与 memory-BW-bound 核心）。`moe_fp4.cpp` 同步改为栈缓冲 `As`/`Azp` 消除每线程堆分配。
+3. **BRGEMM Epilogue 融合（`accum_int4_w4a8_C_tile` / `accum_mxfp4_w4a8_C_tile`）**：
+   - 外提 `Bcomp`/`Bs`/`bias` 加载到 `M` 循环外；对 `out_t == float && ldc == BLOCK_N` 原地写 `C`，`KB == 1`（Stage 2）完全跳过 `Ctmp`。
+4. **实验排除项**：
+   - 对 `w1`（Stage 1）全局预解包反而变慢（`6.67 → 6.96 ms`）：`w1` 单 tile 90 KB（1,408 cacheline）远大于 Store Buffer，不存在明显 store-to-AMX-load 停顿，且体积是 `w2` 的 2×（254 MB），全局写+读带宽代价得不偿失。
+   - 对 `parallel_2d(num_ranges, NB)` 设 `(m_scale=0, n_scale=1)` 会关闭 `use_flat_1d` 兜底并放大 `A` gather 开销（Qwen3.6 `M=2048` 从 `4.44` 退化到 `5.77 ms`），保持默认 `(0, 0)` 最优。
+
+#### (2) 实测性能数据（Xeon 40 Threads, `taskset -c 0-39`, median ms）
+
+**Uniform 路由（Prefill `M=256..2048`；Decode `M=1, 3, 4, 16` 全部保持 `0.98×–1.04×` 无回退，与 `M=1` 参考 100% bit-exact）**：
+
+| 模型 | Shape `(E/k/N/K)` | Dtype | `M=256` | `M=512` | `M=1024` | **`M=2048` (`main` → `#62369`)** | Speedup (`M=2048`) | `int8` 参考 (`M=2048`) |
+|---|---|---|---:|---:|---:|---:|---:|---:|
+| **gemma-4-26B-A4B** TP=2 | `128/8/352/2816` (`gelu`) | `int4_g32` | `2.766 → 2.288` | `4.000 → 3.160` | `5.736 → 4.210` | **`9.332 → 6.576`** | **1.42× (`-2.76 ms`)** | `4.754` |
+| | | `mxfp4` | `2.774 → 2.306` | `4.060 → 3.114` | `6.064 → 4.216` | **`9.445 → 6.709`** | **1.41× (`-2.74 ms`)** | `4.754` |
+| **gemma-4-26B-A4B** TP=1 | `128/8/704/2816` (`gelu`) | `int4_g32` | `5.620 → 5.005` | `6.985 → 6.853` | `9.608 → 8.542` | **`14.891 → 13.221`** | **1.13×** | `9.848` |
+| | | `mxfp4` | `5.427 → 5.047` | `6.879 → 6.652` | `9.855 → 8.576` | **`15.061 → 13.453`** | **1.12×** | `9.848` |
+| **Qwen3.6-35B-A3B** TP=2 | `256/8/256/2048` (`silu`) | `int4_g128` | `1.730 → 1.596` | `2.611 → 2.376` | `3.656 → 3.171` | **`6.636 → 4.393`** | **1.51× (`-2.24 ms`)** | `3.594` |
+| | | `mxfp4` | `2.318 → 2.076` | `2.622 → 2.358` | `3.748 → 3.142` | **`6.610 → 4.344`** | **1.52× (`-2.27 ms`)** | `3.594` |
+| **Qwen3.5-35B-A3B** TP=1 | `256/8/512/2048` (`silu`) | `int4_g128` | `3.389 → 3.098` | `5.055 → 4.552` | `6.764 → 6.009` | **`10.470 → 7.793`** | **1.34× (`-2.68 ms`)** | `6.388` |
+| | | `mxfp4` | `4.521 → 4.081` | `5.068 → 4.592` | `6.676 → 6.012` | **`10.440 → 7.841`** | **1.33× (`-2.60 ms`)** | `6.388` |
+| **gpt-oss-20b** | `32/4/2880/2880` (`swiglu`) | `mxfp4` | `5.753 → 5.529` | `8.477 → 7.591` | `12.299 → 11.665` | **`19.923 → 19.314`** | **1.03×** | — |
+
+**偏斜 Zipf 路由实测（`gemma-4-26B-A4B` TP=2, `INT4_W4A8`, `M=2048`）**：
+- `zipf_random_pos`（`min/med/max = 0/30/700`）：`10.426 ms` → **`6.258 ms`**（**1.67×**）
+- `zipf_clustered`（`min/med/max = 0/26/688`）：`16.045 ms` → **`6.444 ms`**（**2.49×**）
