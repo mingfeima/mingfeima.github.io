@@ -85,7 +85,7 @@ kernels.
 | **NoPE MLA (`qk_rope_head_dim=0, d_nope=256, d_v=256`)** | FlashMLA / FA3 / TRT-LLM | Needs validation/adaptation in `flash_mla_prefill` / `flash_mla_decode` / `flash_mla_sparse_fwd` | Needs validation/adaptation in `intel_amx_backend` |
 | **DSA Indexer (base: `mqa_logits`, `paged_mqa_logits`, `store_index_k_cache`, `head_gate`, `fast_topk`)** | DeepGEMM / CUDA JIT / Triton | Has `sgl_fp8_mqa_logits` & `sgl_fp8_paged_mqa_logits`; lacks `fused_store_index_k_cache` and needs `fast_topk_transform_fused` check | **Missing**: entire `DSAIndexer` has no CPU backend |
 | **DSA KPool (compress write, tail scatter, metadata fusion, fused top-k)** | Triton / CUDA | `DSAIndexerKPool` does not wire XPU MQA logits; KPool Triton/SYCL ops & decode gather (`TOPK % 16 == 0` assert) need fixes | **Missing**: no CPU KPool indexer or compress-write kernels |
-| **DSA Sparse Attention** | `flash_mla_sparse` / FA3 / TRT-LLM | Dense `flash_mla_prefill` + gather-copy `flash_mla_decode` (sparse `flash_mla_sparse_fwd` only wired for HiSparse) | **Missing**: no `flash_mla_sparse_cpu` |
+| **DSA Sparse Attention** | `flash_mla_sparse` / FA3 / TRT-LLM | Dense `flash_mla_prefill` + gather-copy `flash_mla_decode` (sparse `flash_mla_sparse_fwd` only wired for HiSparse) | **Missing**: no `flash_mla_sparse_fwd_cpu` |
 | **FP8 KV dequant (`dequantize_k_cache_paged_dsa`)** | Triton | Missing | Missing |
 
 ## Work Items
@@ -123,9 +123,9 @@ kernels.
 #### 4. NoPE MLA + DSA + KPool End-to-End Path
 - **Xeon CPU**:
   - Add CPU backend support for `DSAAttnBackend`, `DSAIndexer`, and `DSAIndexerKPool`:
-    - Indexer Q/K prep (`k_norm`, head gate, FP8 or BF16 quantization, paged index K cache write).
-    - `mqa_logits_cpu` / `paged_mqa_logits_cpu` (evaluate BF16 vs FP8 AMX for indexer logits).
-    - `fast_topk_v2_cpu` / `fast_topk_transform_fused_cpu`.
+    - Indexer Q/K prep (`k_norm`, head gate, FP8 quantization, paged index K cache write via `fused_store_index_k_cache_cpu`).
+    - `fp8_mqa_logits_cpu` / `fp8_paged_mqa_logits_cpu` (AMX compute over FP8 indexer Q/K + per-block scales).
+    - `fast_topk_v2_cpu` / `fast_topk_transform_fused_cpu` / `fast_topk_transform_ragged_fused_cpu`.
     - KPool compress write, tail updates, and top-k expansion (`index_kpool > 1`).
     - Verify/adapt `intel_amx_backend` MLA kernels for `qk_rope_head_dim=0`, `qk_nope_head_dim=256`, `v_head_dim=256`.
 - **Intel XPU**:
@@ -138,7 +138,7 @@ kernels.
 ### P1: Core Performance Kernels
 
 1. **Native Sparse MLA Attention (Prefill + Decode)**:
-   - **Xeon CPU**: Implement AMX `flash_mla_sparse_cpu` indexing directly into paged KV cache via `topk_indices` (`page_table_1`), supporting `qk_rope_head_dim=0` and `d_v=256`.
+   - **Xeon CPU**: Implement AMX `flash_mla_sparse_fwd_cpu` indexing directly into paged KV cache via `topk_indices` (`page_table_1`), supporting `qk_rope_head_dim=0` and `d_v=256`.
    - **Intel XPU**: Replace `_forward_intel_xpu_sparse_decode`'s PyTorch gather-copy + `flash_mla_decode` and `_forward_intel_xpu_dense_prefill` with native `flash_mla_sparse_fwd` for both prefill and decode (with KPool tail support).
 2. **DSA Indexer & KPool Kernel Fusion**:
    - **Intel XPU**: Implement SYCL `fused_store_index_k_cache`, verify/implement `fast_topk_v2` / `fast_topk_transform(_ragged)_fused`, and optimize KPool Triton/SYCL kernels (`kpool_softmax_rotate_write_cache`, `kpool_assemble_softmax_rotate_write_cache`, `kpool_write_tail_and_maybe_compress`, KPool metadata fusion).
@@ -186,14 +186,18 @@ kernels.
 All `[1/N]`–`[6/N]` PRs are merged, covering KDA prefill/decode/verify/o_norm, mHC (single-layer + cross-layer fusion), Clamped SwiGLU, and arbitrary-`E` MoE top-k routing. Remaining Xeon CPU work will follow a **kernel-first, then end-to-end adaptation** order:
 
 1. **Phase 1 — Key CPU Kernels (`[7/N]`+)**:
-   - **DSA Indexer & KPool kernels**:
-     - `mqa_logits_cpu` / `paged_mqa_logits_cpu` (AMX BF16/FP8).
-     - `fast_topk_v2_cpu` / `fast_topk_transform_fused_cpu` (AVX-512 fused top-k + `page_table` transform).
-     - Fused `k_norm + quant + store_index_k_cache`, plus KPool compress write, tail scatter, and top-k expansion (`index_kpool > 1`).
-   - **Native Sparse MLA (`flash_mla_sparse_cpu`)**:
-     - AMX sparse MLA indexing directly into paged KV cache via `topk_indices` (`page_table_1`), supporting NoPE MLA (`qk_rope_head_dim=0`, `qk_nope_head_dim=256`, `v_head_dim=256`), plus online/paged FP8 KV dequantization if FP8 KV is enabled.
-   - **KDA 3-in-1 Fused Decode (`kda_fused_decode_cpu`)**:
-     - Fuse `causal_conv1d_update` + KDA recurrence + `o_norm(sigmoid)` to keep Q/K/V and state updates in cache during decode.
+   - **DSA Indexer & KPool**:
+     - `fp8_mqa_logits_cpu` — Prefill/extend indexer MQA logits over FP8 `q` and contiguous FP8 `k` (+ scales) with per-head weights.
+     - `fp8_paged_mqa_logits_cpu` — Decode indexer MQA logits over FP8 `q` and paged FP8 index K cache via `block_table`.
+     - `fast_topk_v2_cpu` — Per-row top-k selection over indexer logits with variable `lengths` and optional `row_starts`.
+     - `fast_topk_transform_fused_cpu` / `fast_topk_transform_ragged_fused_cpu` — Fused top-k selection + `page_table` / ragged offset index translation.
+     - `fused_store_index_k_cache_cpu` — Fused FP8 quantization and scatter-write of indexer keys into the paged index K cache.
+     - `kpool_softmax_rotate_write_cache_cpu` / `kpool_assemble_softmax_rotate_write_cache_cpu` / `kpool_write_tail_and_maybe_compress_cpu` / `scatter_kpool_tail_updates_cpu` — KPool compression (softmax-weighted pool reduction + Hadamard rotation + FP8 quantize/write) and tail buffer updates (`index_kpool > 1`).
+   - **Native Sparse MLA**:
+     - `flash_mla_sparse_fwd_cpu` — AMX sparse MLA forward (prefill & decode) gathering directly from paged KV cache via top-k `indices`, supporting NoPE MLA (`qk_rope_head_dim=0`, `qk_nope_head_dim=256`, `v_head_dim=256`).
+     - `dequantize_k_cache_paged_dsa_cpu` — Paged FP8 DSA KV cache dequantization (or fused online dequant inside `flash_mla_sparse_fwd_cpu` when FP8 KV is enabled).
+   - **KDA 3-in-1 Fused Decode**:
+     - `kda_fused_decode_cpu` — Fused `causal_conv1d_update` + KDA recurrent state update + `o_norm(sigmoid)` in a single pass to avoid L3/DDR round-trips during decode.
 2. **Phase 2 — End-to-End Model Adaptation & Verification**:
    - Wire CPU backend into `DSAAttnBackend`, `DSAIndexer`, `DSAIndexerKPool`, and adapt `intel_amx_backend` MLA paths for NoPE MLA (`qk_rope_head_dim=0`, `d_v=256`).
    - Relax `Glm5NextForConditionalGeneration.shared_experts_fusion_disable_reason` for Xeon CPU (`E=288 -> 289`, `topk=8 -> 9`, backed by `#60438`) and verify FP8 MoE `swiglu_limit=10.0` end-to-end.
