@@ -1,6 +1,6 @@
 # [XPU] sgl-kernel-xpu: CI Speedup & Test Suite Optimization
 
-针对 [sgl-project/sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) 进行系统性 CI 加速与测试套件优化，聚焦两个核心目标：
+针对 [sgl-project/sgl-kernel-xpu](https://github.com/sgl-project/sgl-kernel-xpu) 进行系统性 CI 加速与测试套件优化（Tracking RFC：[sgl-kernel-xpu#685](https://github.com/sgl-project/sgl-kernel-xpu/issues/685)），聚焦两个核心目标：
 
 1. **PR CI（`pr-test-xpu.yml`）**：在不牺牲回归覆盖率的前提下，将端到端耗时从 **~116 min** 压降至 **20–30 min**（纯 Python / 测试改动 PR **<15 min**）。
 2. **Nightly JIT CI（`sgl-kernel-nightly.yml`）**：将冷缓存 JIT 测试耗时从 **6.5 h** 压降至 **<1 h**。
