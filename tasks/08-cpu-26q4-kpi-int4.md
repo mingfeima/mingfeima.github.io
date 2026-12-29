@@ -352,3 +352,46 @@
 | **`gemma4-global-s2048`** (`8/1, D=512, 5L`) | **`3`** | **`106.55`** | `93.56` | `68.20` | **`66.63`** | **1.60×** | **`0.533 → 0.333 ms`** | **`188.8 GB/s`** |
 | **`qwen3.8-full-s2048`** (`12/2, D=256, 16L`) | **`3`** | **`113.28`** | `97.30` | `78.42` | **`77.22`** | **1.47×** | **`1.812 → 1.235 ms`** | **`163.0 GB/s`** |
 | **`qwen3.6-full-s2048`** (`8/1, D=256, 10L`) | **`3`** | **`75.58`** | `63.67` | `49.99` | **`50.69`** | **1.49×** | **`0.756 → 0.507 ms`** | **`124.1 GB/s`** |
+
+---
+
+### 5.5 P1：Communication（`shm_allreduce` / `shm.cpp` & `x86_64/shm.h`）
+
+- **PR**：[`sgl-project/sglang#62929`](https://github.com/sgl-project/sglang/pull/62929)（branch `opt/comm`）
+- **改动文件**：`python/sglang/kernels/aot/csrc/cpu/{shm.cpp,x86_64/shm.h}`（所有快速路径位于 `#if defined(__x86_64__)` 内，`aarch64/shm.h` 零改动）
+- **Benchmark 套件**：`sgl-cpu-tests` 新增 `bench_comm/`（覆盖 Qwen3.8-27B / gemma-4-26B-A4B / Qwen3.6-35B-A3B 的 Decode/Prefill `shm_allreduce` 及 TP=2 同 Socket 跨 SNC、跨 Socket UPI、TP=4 三种拓扑）与 `bench_small_ops/`。
+
+#### (1) 根因定位与优化内容
+
+微基准复现确认：Qwen3.8-27B Prefill（`M=2048`, 20 MiB × 128 calls）在 `main` 上纯 `shm_allreduce` 耗时 **65.6 ms**（同 Socket 跨 SNC `40.9 GB/s`）/ **83.0 ms**（跨 Socket `32.3 GB/s`），Decode（`M=3`）为 `13.6–13.8 us/call`（128 calls = **1.76 ms**），是 Communication Gap 的主要内核来源。
+
+1. **单次 OpenMP 并行区 + Per-Thread 跨 Rank 同步（零内部 OMP barrier）**：
+   - 原实现每次 `distributed_naive_reduce` 触发 4 次独立 `#pragma omp parallel for` fork/join。在 `allreduce_workspace` 中新增 64B 对齐的 `ThreadStateSlot thread_states[kMaxShmThreads]`，当所有 rank 线程数一致（`ctx->uniform_num_threads`）时，每线程 `tid` 仅与对端同 `tid` 同步，将 copy → sync → reduce → gather 合并为单次 `#pragma omp parallel num_threads(uniform_nth)`，消除全部内部 `#pragma omp barrier`。
+2. **64B AVX-512 向量化与原生 AVX512-BF16**：
+   - 以 4×64B 展开的 temporal AVX-512 拷贝、2×64B 展开的 `num_peers == 1` 快速归约和原生 `_mm512_cvtne2ps_pbh` / `_mm512_cvtneps_pbh` 替代原 32B AVX2 读写与 9 指令软件 BF16 转换；自旋等待使用 acquire/release 原子操作并加入 `_mm_pause()`。
+3. **零冗余本地 slice 访存与 64B 对齐切分**：
+   - `symmetric_naive_all_reduce` 直接读取本地 `data_ptr`；`distributed_naive_reduce` Pass 1 仅向 SHM 拷贝 peer slices，Pass 2 按 64B 对齐边界单遍同时写回 `data_ptr` 与 `local_shm`，Pass 3 跳过自身 slice。
+4. **TP > 2 自适应切换阈值**：
+   - `group_size > 2` 时将 `symmetric → distributed` 阈值由 `1 MiB` 降为 `256 KiB`，减少跨 rank 远程读放大。
+5. **后续交接项**：
+   - Small Ops（`parallel_for_small_op` 二元串行/全池分发、`causal_conv1d_update_cpu` 状态更新融合与 Decode `Compiled-region gaps` 排查）已整理至 `HANDOFF_SMALL_OPS_CPU.md`。
+   - CPU vs CUDA/ROCm 通信算子盘点（`all_to_all` 接入、融合 `AR+RMSNorm`、`all_gather`/`reduce_scatter` per-thread 同步、NUMA first-touch & hugepage）已整理至 `HANDOFF_SHM_CPU.md`。
+
+#### (2) 实测性能数据（Xeon 40 Threads/Rank, BF16, median，`test_comm.py` 8/8 通过）
+
+**1) TP=2 同 Socket 跨 SNC（`40-79|80-119`，Xeon Serving 默认绑定）**：
+
+| Case | Shape | Bytes | `main` (us) | **`opt/comm` (`#62929`) (us)** | Speedup | Step Delta | AlgBW |
+|---|---|---:|---:|---:|---:|---:|---:|
+| `qwen3.8-dec-m1` | 1×5120 | 10 KiB | `13.22` | **`8.62`** | **1.53×** | `-0.59 ms` | `1.19 GB/s` |
+| **`qwen3.8-dec-m3`** | 3×5120 | 30 KiB | `13.75` | **`9.36`** | **1.47×** | **`-0.56 ms`** | `3.28 GB/s` |
+| `qwen3.8-pref-m1024` | 1024×5120 | 10 MiB | `276.60` | **`127.34`** | **2.17×** | `-19.11 ms` | `82.34 GB/s` |
+| **`qwen3.8-pref-m2048`** | 2048×5120 | 20 MiB | **`512.71`** | **`225.51`** | **2.27×** | **`-36.76 ms`** | **`92.99 GB/s`** |
+| `qwen3.8-pref-m4096` | 4096×5120 | 40 MiB | `867.44` | **`416.40`** | **2.08×** | `-57.73 ms` | **`100.73 GB/s`** |
+| **`gemma4-dec-m3`** | 3×2816 | 16.5 KiB | `13.65` | **`8.85`** | **1.54×** | **`-0.43 ms`** | `1.91 GB/s` |
+| **`gemma4-pref-m2048`** | 2048×2816 | 11 MiB | `302.49` | **`204.17`** | **1.48×** | **`-8.85 ms`** | `56.49 GB/s` |
+| **`qwen3.6-pref-m2048`** | 2048×2048 | 8 MiB | `230.89` | **`166.21`** | **1.39×** | **`-5.17 ms`** | `50.47 GB/s` |
+
+**2) 其他拓扑对比**：
+- **TP=2 跨 Socket（`0-39|120-159`）**：全部 20 用例加速 **1.07×–1.60×**（Decode `m3` **1.50×–1.55×**；Prefill 20 MiB `648.69 → 579.24 us`，受硬件 UPI 带宽上限 ~36–38 GB/s 约束）。
+- **TP=4（`0-39|40-79|80-119|120-159`）**：Decode `m1..m4` **1.24×–1.87×**，640 KiB–1.25 MiB **1.69×–1.89×**，Prefill 20 MiB `989.46 → 733.67 us`（**1.35×**, `-32.7 ms/step`）。
