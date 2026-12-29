@@ -248,3 +248,66 @@
 - `gemma-4-26B-A4B` TP=2 (`fp8`, `zipf a=1`)：`16.263 → 12.336 ms`（**1.32×**）
 - `Qwen3.5-35B-A3B` TP=1 (`fp8`, `zipf a=1`)：`20.395 → 14.984 ms`（**1.36×**）
 - `DeepSeek-V3` TP=8 (`fp8`, `zipf a=1`)：`43.431 → 36.333 ms`（**1.20×**）
+
+---
+
+### 5.3 P0-3：GDN Prefill & Decode 内核优化
+
+> *进行中（独立 Session 跟进），待补齐。*
+
+---
+
+### 5.4 P0-4：Gemma-4 高性价比快赢项（`gelu_tanh_and_mul_cpu`、`extend_attention_cpu` & `decode_attention_cpu`）
+
+- **PR**：[`sgl-project/sglang#62759`](https://github.com/sgl-project/sglang/pull/62759)（branch `opt/gemma4-p0-4`）
+- **改动文件**：`python/sglang/kernels/aot/csrc/cpu/{vec.h,activation.cpp,extend.cpp,decode.cpp,flash_attn.cpp,flash_mla.cpp}`
+- **Benchmark 套件**：`sgl-cpu-tests` 新增 `bench_attention/`（`extend` + `decode`）与 `bench_activation/`，并在 `bench_moe_gemm/shapes.py` 补齐 Gemma-4 / Qwen3.6 Router shapes。
+
+#### (1) 优化内容
+
+1. **`gelu_tanh_and_mul_cpu`（`vec.h`、`activation.cpp`）**：
+   - 新增 `fast_gelu_tanh`，利用恒等式 $0.5x(1+\tanh(u)) = x \cdot \sigma(2u)$ 复用 AVX-512 `_mm512_rcp14_sigmoid_ps`，彻底替代每向量调用的 SLEEF `tanh()`。
+   - 在 `act_and_mul_kernel_impl` 增加 `grain_size`（每线程至少 8192 元素），消除小 batch（`M=1..4`）OpenMP fork/join 开销。
+2. **`extend_attention_cpu`（`extend.cpp`，同步对齐 `flash_attn.cpp` / `flash_mla.cpp` 分发风格）**：
+   - 统一 prepack / non-prepack 路径为 `extend_attention_kernel_impl<..., USE_PREPACK>`，采用 `cpu::Workspace`（M-invariant 每线程 scratch 在前）、自适应 L1/L2 Tiling（`switch ((block_m << 12) | block_n)`）、代价模型全局 K/V VNNI-2 预打包（64-token sub-chunk 并行保证 `H_KV=1` 打满 40 核）、GQA `(head_kv_id, group_id, q_blk)` 分组、Causal Zigzag + FLOP 前缀和划分 `parallel_for_cost`、SWA 左边界整块跳过，以及 Softmax `valid_n` / `is_first` 剪枝与 16 对齐。
+   - **实验排除项**：per-thread `q_buf` 连续拷贝在 `D=256` 场景引发小 tile Store-to-AMX-Load 停顿（退化 25%–37%），保持直接读取 strided Q 最优。
+3. **`decode_attention_cpu`（`decode.cpp` GQA/MQA 路径，保持 Python `attn_logits` 接口零改动兼容）**：
+   - 新增自适应 `choose_decode_kv_splits`（超出 `attn_logits.size(2)` 时由 `cpu::Workspace` 提供缓冲），并在 `max_eff_seq_len >= 256` 时保持 `BLOCK_H = 16` 避免 GQA 同组重复读 KV。
+   - `index_gemm_kernel_nn` 新增 `M == 2, BLOCK_N = 128`（`2-8-16`）路径，将 Gemma-4 SWA (`GQA 2:1, D=256`) 的 V 扫描从 3 遍降至 2 遍；将 `indices` / `TORCH_CHECK` 移出内层热循环、预取距离提至 `k + 4`、`scale == 0` 跳过读 `C`。
+   - 改为未归一化 `(v_prime, m_s, l_s)` + 单 pass AVX-512 `decode_accumulate_kv_splits`（`actual_splits == 1` 直写 `output`）、融合 AVX-512 `fexp_u20` Softmax、消除 `sinks` 哑分配，以及 `decode_set_kv_buffer` 增加 `grain_size` 省去小 KV 更新的 OpenMP barrier。
+4. **遗留项**：Router GEMM（`weight_packed_linear` 通用 Split-K + 可选 FP32 输出）与 Qwen3.8 GDN `in_proj_ba` (`OC=36`) 已整理至 `HANDOFF_CPU_FUSED_MOE_ROUTER.md`，后续单独推进。
+
+#### (2) 实测性能数据（Xeon 40 Threads, `taskset -c 0-39`, BF16, median）
+
+**1) `gelu_tanh_and_mul_cpu`（`N=1056`, 30L，BF16 + FP16 168 组单测全通过）**：
+
+| `M` | Baseline | **Optimized (`#62759`)** | Speedup | 30L (Before → After) | Effective BW |
+|---:|---:|---:|---:|---:|---:|
+| `1` | `6.41 us` | **`3.03 us`** | **2.12×** | `0.192 → 0.091 ms` | `2.1 GB/s` |
+| `3` | `13.48 us` | **`5.01 us`** | **2.69×** | `0.404 → 0.150 ms` | `3.8 GB/s` |
+| `256` | `40.11 us` | **`17.53 us`** | **2.29×** | `1.203 → 0.526 ms` | `92.5 GB/s` |
+| **`2048`** | **`230.78 us`** | **`61.68 us`** | **3.74×** | **`6.923 → 1.850 ms`** | **`210.4 GB/s`** |
+
+**2) `extend_attention_cpu`（全部 10 用例 `--verify` 通过，`max_diff <= 0.0156`）**：
+
+| Case | `H_Q/H_KV` | `D` | `W` | Baseline | Step 1 (Tiling+WS) | Step 2 (Prepack) | **Step 3 Final (`#62759`)** | **Speedup** | Layers (Base → Opt) | TFLOP/s |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`gemma4-global-p0-e2048`** | `8/1` | `512` | `0` | `6.451 ms` | `9.527 ms` | `3.028 ms` | **`2.057 ms`** | **3.14×** | **`5L: 32.26 → 10.28 ms`** | **16.72** |
+| `gemma4-global-p1024-e1024` | `8/1` | `512` | `0` | `5.238 ms` | `5.758 ms` | `1.979 ms` | **`1.785 ms`** | **2.93×** | `5L: 26.19 →  8.93 ms` | `14.44` |
+| `gemma4-global-p0-e4096` | `8/1` | `512` | `0` | `21.962 ms` | `33.431 ms` | `11.816 ms` | **`7.046 ms`** | **3.12×** | `5L: 109.81 → 35.23 ms` | **19.51** |
+| **`gemma4-swa-p0-e2048`** | `8/4` | `256` | `1024` | `3.117 ms` | `3.329 ms` | `1.414 ms` | **`1.044 ms`** | **2.99×** | **`25L: 77.92 → 26.09 ms`** | `12.35` |
+| **`qwen3.8-full-p0-e2048`** | `12/2` | `256` | `0` | `3.965 ms` | `4.200 ms` | `2.455 ms` | **`1.959 ms`** | **2.02×** | **`16L: 63.44 → 31.35 ms`** | `13.16` |
+| **`qwen3.6-full-p0-e2048`** | `8/1` | `256` | `0` | `2.877 ms` | `3.540 ms` | `1.766 ms` | **`1.162 ms`** | **2.48×** | **`10L: 28.77 → 11.62 ms`** | **14.79** |
+| `llama3-gqa-p0-e2048` | `32/8` | `128` | `0` | `8.716 ms` | `6.589 ms` | `2.664 ms` | **`2.456 ms`** | **3.55×** | `32L: 278.91 → 78.61 ms` | `13.99` |
+
+**3) `decode_attention_cpu`（Cold-DRAM，全部用例 `--verify` 通过，`max_diff <= 0.0039`）**：
+
+| Model / Case | `bs` | Baseline (us) | Step 1 (Microkernel) | Step 2 (Auto-Splits) | **Step 3 Final (`#62759`)** | **Speedup** | Layers (Base → Opt) | Cold-DRAM BW |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **`gemma4-swa-w1024`** (`8/4, D=256, 25L`) | `1` | `48.89` | `37.20` | `35.09` | **`35.88`** | **1.36×** | `1.222 → 0.897 ms` | `116.9 GB/s` |
+| | **`3`** | **`72.00`** | `58.51` | `51.98` | **`53.05`** | **1.36×** | **`1.800 → 1.326 ms`** | **`237.2 GB/s`** |
+| | `4` | `84.10` | `70.14` | `61.57` | **`62.40`** | **1.35×** | `2.102 → 1.560 ms` | `268.9 GB/s` |
+| | `8` | `114.75` | `104.73` | `96.04` | **`93.66`** | **1.23×** | `2.869 → 2.342 ms` | `358.2 GB/s` |
+| **`gemma4-global-s2048`** (`8/1, D=512, 5L`) | **`3`** | **`106.55`** | `93.56` | `68.20` | **`66.63`** | **1.60×** | **`0.533 → 0.333 ms`** | **`188.8 GB/s`** |
+| **`qwen3.8-full-s2048`** (`12/2, D=256, 16L`) | **`3`** | **`113.28`** | `97.30` | `78.42` | **`77.22`** | **1.47×** | **`1.812 → 1.235 ms`** | **`163.0 GB/s`** |
+| **`qwen3.6-full-s2048`** (`8/1, D=256, 10L`) | **`3`** | **`75.58`** | `63.67` | `49.99` | **`50.69`** | **1.49×** | **`0.756 → 0.507 ms`** | **`124.1 GB/s`** |
