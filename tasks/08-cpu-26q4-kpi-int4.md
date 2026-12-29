@@ -251,9 +251,50 @@
 
 ---
 
-### 5.3 P0-3：GDN Prefill & Decode 内核优化
+### 5.3 P0-3：GDN / KDA Prefill & Decode 内核优化及 `intel_amx` Linear Attention Backend
 
-> *进行中（独立 Session 跟进），待补齐。*
+- **PR**：[`sgl-project/sglang#62804`](https://github.com/sgl-project/sglang/pull/62804)（branch `opt/gdn`）
+- **改动文件**：
+  - 内核：`python/sglang/kernels/aot/csrc/cpu/{mamba/fla.cpp,vec.h,torch_extension_cpu.cpp}`、`python/sglang/kernels/aot/python/sgl_kernel/mamba.py`、`python/sglang/srt/model_executor/cpu_graph_runner.py`
+  - 集成：`python/sglang/srt/layers/attention/linear/kernels/{gdn_cpu.py,kda_cpu.py}` 及 `choices.py`、`platform_hook.py`、`utils.py`、`selection.py`、`gdn_backend.py`、`kda_backend.py`
+- **Benchmark 套件**：`sgl-cpu-tests` 更新 `bench_gdn/`（补充 `qwen3.8-27b` TP1/2/4、`bs=3` decode 及 GDN `out` 复用模式），并新增 `models/Qwen3.8-27B/` 与 `models/gemma-4-26B-A4B/` 端到端 Serving / Prefill 评测脚本。
+
+#### (1) 优化内容（Rounds 1–8）
+
+1. **GDN Prefill（`chunk_gated_delta_rule_cpu`）**：
+   - 全融合 intra+inter 执行于每线程 L1d/L2 栈缓冲（0 MB 全局临时内存），支持 `Dv` 维切分（`NV=1/2/4`）与自适应 `CHUNK_SIZE`（`NV=1` 用 `64`、`NV=2/4` 用 `32` 并通过 `union` 复用 intra 缓冲完全驻留 48 KB L1d）；大 batch 走 `cpu::Workspace`（2 MB hugepage）wave-tiled 路径。
+   - 融合 chunk-local cumsum、L2-norm、因式分解 `exp(g[i]-g[j])`（`_mm512_rcp14_nr_ps`，span ≤ 152 时仅 4 次向量 exp）、FP32 前代 `solve_tril`、VNNI-2 `apply_beta_pack_vnni2_kernel`，以及 GDN/KDA 共用的 `chunk_inter_single_chunk`（融合 state decay 与 `[w; qg] @ S` 单次 BRGEMM）。
+   - 支持可选 `out` 原地复用（`Tensor(b!)? out=None`），以及融合 GDN gating（`A_log`/`dt_bias`/`beta_is_raw`、2D/3D strided `a`/`b`、L1d `beta_buf`），彻底省去独立 `fused_gdn_gating_cpu` OpenMP 启动与中间张量。
+2. **KDA Prefill（`chunk_kda_cpu`）**：
+   - Step 3（`Aqk`/`Akk`）新增中点参考的 `BC=64`（1 次 BRGEMM）与 `BC=32`（2 次 BRGEMM）快速路径（保留 `BC=16` 极端门控兜底），配合 wave-tiled `cpu::Workspace` 与 4 行 `_mm_prefetch`。
+3. **GDN / KDA Decode & MTP Verify（`fused_sigmoid_gating_delta_rule_update_cpu`）**：
+   - 两遍行主序 AVX-512 状态更新（`delta_rule_state_update_slice`）、单遍 `dpbf16` L2-norm、`Dv` 切分（`BV ∈ {128, 64, 32}`）、零拷贝 strided `a`/`b`、独立单步 decode 快速路径，以及精简 KDA 门控（`_mm512_exp_u20_ps` + `_mm512_rcp14_nr_ps` + 单次加载 `q`/`k`）。
+   - 线性链 MTP Verify（`steps ≥ 2`）新增 2-step 寄存器融合 WY 块（`delta_rule_chain_wy2`），将 MTP `K=3`（`steps=4`）状态读遍数减半（8 → 4）。
+4. **独立 `intel_amx` Linear Attention Backend**：
+   - 新增 `CpuGDNKernel`（`defers_prefill_gates=True`，直传 `A_log`/`dt_bias`/`output`）与 `CpuKDAKernel`（直传 `output`），非 ARM64 CPU 默认 `linear_attn_backend="intel_amx"`，对 `gdn_triton.py`/`kda_triton.py` 零侵入。
+5. **实验排除项**：
+   - GDN `CHUNK_SIZE=128` 导致每 token FLOPs 增 45% 且 intra 溢出 L1d（退化 23%–36%）；KDA 放宽 `use_fused >= 70%` 会使 `tp1/tp2` 退化 37%–52%，保持 `>= 90%` 最优。
+   - MTP Verify 中 `_mm512_stream_ps` 绕过 504 MiB Socket L3 导致 TP1/2/4 退化；4-step WY 因半行步长与 4-way 缓存组冲突不如 2-step 满行 WY；KDA 门控用 3 阶 `_mm512_fexp_u20_ps` 不满足 `atol=2e-5` 精度，选用 5 阶 `_mm512_exp_u20_ps` 通过全部 26 项 `test_mamba.py` 单测。
+
+#### (2) 实测性能数据
+
+**1) 算子级 Microbench（Xeon 40 Cores / 1 NUMA node, BF16, `sgl-cpu-tests/bench_gdn`）**：
+- **GDN Prefill（30 组基线用例 vs `main`）**：Default 几何均值 **1.293×**（最高 **1.69×**）；InPlace `out` 几何均值 **1.570×**（最高 **2.03×**，如 `qwen3.8-27b-tp2 T=2048` **1.96×**、`qwen3.5-397b-tp8 T=1024` 在 R2 基础上再提 **1.42×**）。
+- **GDN Prefill 融合 Gating（30 组 Qwen3.5 `T=128..8192` vs unfused）**：几何均值 **1.058×**（全部正收益，`T=128` 最高 **1.286×**，`qwen3.5-35b-tp2 T=2048` **1.131×**）。
+- **KDA Prefill（`glm5.3-flash`, 16 组用例）**：R3 较 R1 几何均值 Default **1.117×** / InPlace **1.127×**（最高 **1.28×**）。
+- **GDN / KDA Decode（vs `main`）**：GDN **1.18×–1.19×**（60 用例）；KDA **1.11×–1.13×**（28 用例）。
+- **KDA MTP K=3 Verify（`steps=4`）**：TP1/2/4/8 几何均值 **1.090×**（TP2 **1.135×**，TP8 **1.227×**），单步 Decode 无回退（`1.001×`）。
+
+**2) 端到端 Serving A/B 实测（`INCModel4/Qwen3.8-27B-W4A16-AutoRound`, `TP=2`, `NUMA 1+2 (40-79|80-119)`, `--enable-torch-compile`, CPU graph `decode=[3], prefill=[2048,4096]`）**：
+
+| 指标 | `main` (`64ec631bae`) | **`opt/gdn` (`#62804`)** | 加速比 / 变化 |
+|---|---:|---:|---:|
+| **单请求精确 2048-token Prefill（CPU graph）** | `3027.1 ms` (`676.5 tok/s`) | **`2143.7 ms`** (`955.4 tok/s`) | **1.412×**（**-29.2%**） |
+| **4096-token Prefill Batch（CPU graph，2 seqs）** | `721.0 tok/s` | **`1196.5 tok/s`** | **1.660×**（**+66.0%**） |
+| **Serving (`BS=3, IN=2048, OUT=2048`) Mean TTFT** | `7180.87 ms` | **`4427.32 ms`** | **1.622×**（**-38.3%**） |
+| **Serving (`BS=3, IN=2048, OUT=2048`) Median TTFT** | `8951.21 ms` | **`5451.48 ms`** | **1.642×**（**-39.1%**） |
+| **Serving Mean TPOT / ITL** | `84.34 ms` | **`83.19 ms`** | **1.014×**（`-1.15 ms/tok`） |
+| **Serving Output Throughput (`BS=3, OUT=2048`)** | `34.16 tok/s` | **`35.15 tok/s`** | **1.029×**（总耗时 `179.87 → 174.77 s`） |
 
 ---
 
