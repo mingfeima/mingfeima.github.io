@@ -316,7 +316,7 @@
    - 新增自适应 `choose_decode_kv_splits`（超出 `attn_logits.size(2)` 时由 `cpu::Workspace` 提供缓冲），并在 `max_eff_seq_len >= 256` 时保持 `BLOCK_H = 16` 避免 GQA 同组重复读 KV。
    - `index_gemm_kernel_nn` 新增 `M == 2, BLOCK_N = 128`（`2-8-16`）路径，将 Gemma-4 SWA (`GQA 2:1, D=256`) 的 V 扫描从 3 遍降至 2 遍；将 `indices` / `TORCH_CHECK` 移出内层热循环、预取距离提至 `k + 4`、`scale == 0` 跳过读 `C`。
    - 改为未归一化 `(v_prime, m_s, l_s)` + 单 pass AVX-512 `decode_accumulate_kv_splits`（`actual_splits == 1` 直写 `output`）、融合 AVX-512 `fexp_u20` Softmax、消除 `sinks` 哑分配，以及 `decode_set_kv_buffer` 增加 `grain_size` 省去小 KV 更新的 OpenMP barrier。
-4. **遗留项**：Router GEMM（`weight_packed_linear` 通用 Split-K + 可选 FP32 输出）与 Qwen3.8 GDN `in_proj_ba` (`OC=36`) 已整理至 `HANDOFF_CPU_FUSED_MOE_ROUTER.md`，后续单独推进。
+4. **遗留项**：Router GEMM（`weight_packed_linear` 通用 Split-K + 可选 FP32 输出）与 Qwen3.8 GDN `in_proj_ba` (`OC=36`) 已在下方 [5.6](#56-p0-4-续router-gemm--skinny-linear-统一优化weight_packed_linear--linear_bf16_fp32_cpu)（PR `#63118`）中完成。
 
 #### (2) 实测性能数据（Xeon 40 Threads, `taskset -c 0-39`, BF16, median）
 
@@ -395,3 +395,41 @@
 **2) 其他拓扑对比**：
 - **TP=2 跨 Socket（`0-39|120-159`）**：全部 20 用例加速 **1.07×–1.60×**（Decode `m3` **1.50×–1.55×**；Prefill 20 MiB `648.69 → 579.24 us`，受硬件 UPI 带宽上限 ~36–38 GB/s 约束）。
 - **TP=4（`0-39|40-79|80-119|120-159`）**：Decode `m1..m4` **1.24×–1.87×**，640 KiB–1.25 MiB **1.69×–1.89×**，Prefill 20 MiB `989.46 → 733.67 us`（**1.35×**, `-32.7 ms/step`）。
+
+---
+
+### 5.6 P0-4 续：Router GEMM & Skinny Linear 统一优化（`weight_packed_linear` & `linear_bf16_fp32_cpu`）
+
+- **PR**：[`sgl-project/sglang#63118`](https://github.com/sgl-project/sglang/pull/63118)（branch `opt/weight_packed_linear`）
+- **改动文件**：`python/sglang/kernels/aot/csrc/cpu/{common.h,gemm.h,gemm.cpp,gemm_fp32.cpp,qkv_proj.cpp,topk.cpp,torch_extension_cpu.cpp}`、`python/sglang/kernels/ops/gemm/bf16_fp32.py`、`python/sglang/srt/{layers/amx_utils.py,model_executor/cpu_graph_runner.py,models/deepseek_v2.py,models/nemotron_h.py}`、`test/registered/cpu/{test_gemm.py,test_router_logits_precision.py}`
+- **Benchmark 套件**：`sgl-cpu-tests/bench_moe_gemm/{shapes.py,bench_gemm.py}` 新增 `deepseek-v3-router` (`256×7168`)、`qwen3.8-in-proj-ba-tp2/tp3` (`48×5120`, `36×5120`)、`small-oc-12` (`12×2048`)、`shared-expert-gate` (`1×5120`)。
+
+#### (1) 优化内容
+
+1. **`weight_packed_linear` 统一任意 `OC > 0` 与 Small-M Split-K（`gemm.cpp`, `common.h`, `amx_utils.py`）**：
+   - 2D BF16/FP16 VNNI-2 预打包放开任意 `OC > 0`（`[NB, K/2, nb_size, 2]`），移除历史 `use_fma_gemm` / FP32 转置 fallback 路径；新增 `tinygemm_kernel_nn_remainder`（含 `N == 1` 专用 dot-product 快速路径），仅在 `M >= 256 && tail_n > 1` 时走 AMX tail padding。
+   - 新增 `parallel_for_2stage`（单 OpenMP 并行区 + 1 次 barrier）实现 2-stage Split-K，搭配 `parallel_2d` 单任务快路径（`total <= 1` 免 fork/join）与 `ROWS <= 2` 2-way K-unroll + `PREFETCH_SIZE_K = 16`。
+   - 新增可选 `out_dtype=torch.float32` 输出，接入 `deepseek_v2.py`（`MoEGate`）与 `nemotron_h.py`，避免多余的 BF16→FP32 拷贝并保证 router 精度。
+2. **新增 `linear_bf16_fp32_cpu`（`gemm_fp32.cpp`, `bf16_fp32.py`, `deepseek_v2.py`）**：
+   - 覆盖 `bf16/fp16 × fp32 → fp32` 权重未预打包的 MoE router（`router_fp32=True` 及调用 `linear_bf16_fp32` 的模型）：
+     - **Path A（`M >= 64, amx_tiles >= 8, BF16, K % 32 == 0`）**：AVX-512 向量化打包为 BF16×2 补偿 VNNI-2 布局 `[NB, 2, K/2, 32, 2]`（`cpu::WeightCache` 缓存），执行双 AMX BRGEMM（`hi + lo`），并在 `MB * NB < num_threads && K >= 2560` 时走 AMX Split-K。
+     - **Path B / C（小 M）**：AVX-512 FP32 寄存器分块 `tinygemm_kernel_nt`（`M=1` 扩至 `BLOCK_N=8`、`M<=2` 2-way K-unroll）+ `parallel_for_2stage` Split-K。
+3. **清理 `topk.cpp` 重复实现**：
+   - 将 Grok 专用 `fused_moe_router_cpu` 从 `topk.cpp` 迁入 `gemm_fp32.cpp` 复用 `tinygemm_nt_tile<scalar_t, false>`，净删 `topk.cpp` ~280 行重复代码。
+
+#### (2) 实测性能数据（Xeon 40 Threads, `taskset -c 0-39`, BF16, median ms）
+
+**1) `weight_packed_linear` vs `onednn_bf16`（`sgl-cpu-tests/bench_moe_gemm` 全量 270 点几何平均 **3.11×**，零回退）**：
+
+| Shape | Model / Layer | `M=1` (`onednn → bf16`) | `M=3` (`onednn → bf16`) | `M=4` (`onednn → bf16`) | `M=2048` (`onednn → bf16`) |
+|---|---|---:|---:|---:|---:|
+| **`128×2816`** | `gemma4-26b-a4b-router` (30L) | `0.022 → 0.012` (**1.8×**) | `0.040 → 0.013` (**3.1×**) | `0.040 → 0.013` (**3.1×**) | `0.263 → 0.260` |
+| **`256×7168`** | `deepseek-v3-router` | `0.025 → 0.013` (**1.9×**) | `0.056 → 0.015` (**3.7×**) | `0.055 → 0.015` (**3.7×**) | `1.487 → 0.315` (**4.7×**) |
+| **`48×5120`** | `qwen3.8-in-proj-ba-tp2` (48L) | `0.023 → 0.013` (**1.8×**) | `0.039 → 0.014` (**2.8×**) | `0.038 → 0.013` (**2.9×**) | `0.433 → 0.056` (**7.7×**) |
+| **`36×5120`** | `qwen3.8-in-proj-ba-tp3` | `0.023 → 0.013` (**1.8×**) | `0.041 → 0.013` (**3.2×**) | `0.039 → 0.013` (**3.0×**) | `0.410 → 0.079` (**5.2×**) |
+| **`12×2048`** | `small-oc-12` | `0.014 → 0.007` (**2.0×**) | `0.025 → 0.007` (**3.6×**) | `0.025 → 0.007` (**3.6×**) | `0.074 → 0.035` (**2.1×**) |
+| **`1×5120`** | `shared-expert-gate` | `0.013 → 0.003` (**4.3×**) | `0.014 → 0.003` (**4.7×**) | `0.014 → 0.003` (**4.7×**) | `0.034 → 0.021` (**1.6×**) |
+
+**2) `linear_bf16_fp32_cpu`（FP32 权重 router，median us）**：
+- `256×7168`：`M=1` **`12.84 us`**、`M=4` **`17.08 us`**、`M=64` **`41.36 us`**（AMX Split-K）、`M=2048` **`767.76 us`**。
+- `128×2816`：`M=1` **`10.28 us`**、`M=4` **`12.46 us`**、`M=64` **`25.54 us`**。
