@@ -198,8 +198,9 @@
 #### P0-B：MoE 动态原子 Tile-Queue 调度（冲刺 Gemma-4 TTFT ≥ 90%）
 - 针对 ShareGPT 偏斜路由（35–124 活跃专家、热点达 64 blocks），以单 OMP 区 + 持久原子 `(expert_id, mb_tile, nb_chunk)` 队列替代静态分桶，同线程连续领块复用私有 L1d/L2 `B_tmp`（零全局扩容、零 L3 污染），并补回 `accum_mxfp4_w4a8_C_tile`；在 `uniform + zipf(a=2.0)` 门禁下提速 15%–20% 即可达标。
 
-#### P0-C：W4A8 前置量化融合 + 消除 `Aq` L2 Snoop（冲刺 Qwen3.8 TTFT ≥ 90%，兼顾 Gemma-4）
-- 融合 `shm_allreduce + (gemma_)rmsnorm + quant`、`(gemma_)fused_add_rmsnorm + quant`、`silu/gelu_and_mul + quant` 直出 `(Aq, As, Azp)`；对未融合大 `M` 入口做 `Aq` 双缓冲轮转，消除 20-way L2 `S→M` snoop 风暴（预计省 `120–180 ms`）。
+#### P0-C：W4A8 `int4_scaled_mm_cpu` 内部量化与 `Aq` L2 Snoop 消除（冲刺 Qwen3.8 TTFT ≥ 90%，兼顾 Gemma-4）
+- **设计约束**：CPU INT4 W4A8 采用 `K_BLOCK=512` 分组非对称 `(Aq, As, Azp)`，与 CUDA 对称 FP8/FP4 2-tuple 边界不对齐，不再跨模型层强耦合前置量化融合（纯 BF16 融合已收口至 P1-A），全部优化收口在 C++ 内核与 `cpu::Workspace` 内部（对 Python 零侵入）。
+- **技术方案**：① 大 `M` Prefill（受 `aq_bytes` 与 `N` 维共享度门控）对 `Workspace` 中的 `Aq` 做双缓冲/槽位轮转，消除 Stage 0 覆写 20 核私有 L2 `Shared` 态缓存行触发的 `S→M` snoop 风暴（同步惠及 `mxfp4`/`int8`）；② 在 `gemm_int4.cpp` 内部探索单 OMP 区 / 按 tile 就地量化，减少 Stage 0→Stage 1 barrier 与 `Aq` 写回重读开销。
 
 #### P1-A：对齐 CUDA 路径的小算子融合与小 Batch 并行度治理（双模型 TTFT/TPOT 余量补强，不耦合 Quant）
 - **通用跨模型融合（最高 ROI）**：`shm_allreduce + residual_add + (gemma_)rmsnorm` 单 OMP 区融合（纯 BF16 输出，直接挂接 `layer_boundary/fusions/allreduce.py` 的 `forward_with_allreduce_fusion`，覆盖 Qwen3.8 128 次/步 + Gemma-4 60 次/步，省 1 次 40 核 barrier 与 L3/DRAM 往返）。
