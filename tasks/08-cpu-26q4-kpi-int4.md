@@ -185,39 +185,29 @@
 
 ### 4.2 第二轮冲刺计划（目标：双 P0 模型全面跨过 ≥ 90% Projection）
 
-按缺口大小与投入产出比排序：
+按 **ROI（收益 / 改动成本）与达标阻塞度** 重新排定优先级：
 
-#### Step 0：标准 KPI 评测机基线复测校准
-- 在官方 KPI 机器（无 `AvenueCity` ES `~1.15 GHz` AMX 限频波动）上对 `main` (`7befe72e72`) 重跑 `Qwen3.8-27B`、`gemma-4-26B-A4B`、`Qwen3.6-35B-A3B`：
-  - 确认 `Qwen3.6-35B-A3B` TTFT 是否已跨过 **≥ 80%** 达标线；
-  - 核查官方机上 `Qwen3.8-27B` Decode Dense GEMM（`33.60 ms` vs 单节点实测 Cold-DRAM `23.84 ms`）是否存在跨 NUMA 权重页分布或绑核差异。
+#### Step 0：已知退化快修 + 标准机基线校准（最高 ROI，先行清障）
+- **低成本高确定性修复**：① `qwen3_5.py` 将 `Hv/Hk = 3` 补入 CPU `_GDN_FUSED_QKVZBA_RATIOS`，消除 Qwen3.8 48L GDN 退回 Python `split + contiguous + cat`；② `rope.cpp` 补齐 2D `mrope` AVX-512 向量化与纯文本等值行快路径（消除标量循环）；③ 默认关闭无正收益的 CPU Prefill Graph。
+- **官方 KPI 机复测**：验收 `Qwen3.6` TTFT（≥ 80%），核查 `Qwen3.8` Decode GEMM（`33.6 ms` vs 单节点 `23.8 ms`）跨 NUMA 页分布与绑核差异。
 
-#### P0-A：CPU Graph Runner 止血与 Decode 框架去开销（Gemma-4 保 TPOT 90% + Qwen3.8 TPOT 头号抓手）
-- **详细方案**：见 [`09-cpu-graph-runner.md`](./09-cpu-graph-runner.md)。
-- **Gemma-4 Graph 退化修复**：定位并消除 `--enable-torch-compile` 下 Gemma-4 Decode TPOT 从 `50.46 ms` 退化至 `246.45 ms` 的根因（Graph Break / Guard 检查 / Padding 带宽浪费）；**默认关闭无收益的 CPU Prefill Graph**。
-- **Qwen3.8 Decode 间隙压缩**：官方画像中 Serving TPOT `62.08 ms` 相对内部算子耗时存在 **`~8.9 ms` Step 外调度开销 + `3.00 ms` `Compiled-region gaps`**（占达标缺口的 ~60%）。落地：
-  1. 将 `cpu_graph_patch_boundary_classes` 移出每步 `execute()` 热路径，`intel_amx_backend` 预分配复用 `attn_logits`；
-  2. 推进单层 Regional Compilation（`bs=1` 静态 + `bs>=2` Dynamic 双图），中期演进至零编译的 **C++ Command Tape**。
+#### P0-A：CPU Graph Runner 止血与 Decode 去框架开销（头号缺口：Qwen3.8 TPOT 差 ~25pp + Gemma-4 Graph 退化）
+- 详见 [`09-cpu-graph-runner.md`](./09-cpu-graph-runner.md)。移除每步 `cpu_graph_patch_boundary_classes` 热路径 patch 与 `attn_logits` 重复分配，修复 Gemma-4 `--enable-torch-compile` 退化（`50.5 → 246.5 ms`）。
+- 落地单层 Regional Compile（`bs=1` 静态 + `bs>=2` Dynamic 双图），压降 Qwen3.8 Decode `~12 ms` 调度与 `Compiled-region gaps`，中期演进至零编译 C++ Command Tape。
 
-#### P0-B：INT4 / MXFP4 / FP8 MoE 动态 Tile-Queue 调度（冲刺 Gemma-4 TTFT ≥ 90%）
-- **根因约束**：真实 ShareGPT 预填充下 Gemma-4 每层仅激活 **35–124 / 128** 个专家，热点专家高达 **2048 tokens（64 blocks）**；静态分桶无法兼顾 `parallel_2d` 切分边界与跨核负载均衡，且全局预解包 `w2`（~121 MiB/rank/layer）会击穿共享 L3。
-- **技术方案**：
-  1. **单次 OpenMP 并行区 + 持久原子任务队列（Persistent Atomic Tile Queue）**：将活跃专家切分为细粒度 `(expert_id, mb_tile, nb_chunk)` 任务，各线程通过原子游标动态领块；当同一线程连续领到同一 `(expert_id, nb_chunk)` 的相邻 `mb_tile` 时直接复用线程私有 L1d/L2 `B_tmp` 已解包权重，**零全局 `B_tmp` 扩容、零 L3 污染、彻底消除 3.1× 尾线程不均与 TP0/TP1 AllReduce 等待**。
-  2. 同步补回 `#62369` 中已验证正向无害的 `accum_mxfp4_w4a8_C_tile` 尾声融合与 `moe_fp4.cpp` 栈缓冲清理。
-  3. 全量通过 `sgl-cpu-tests/bench_moe_gemm`（`uniform + zipf(a=2.0)` 双路由）门禁；仅需将 `fused_experts_cpu` 提速 **15%–20%** 即可将 Gemma-4 TTFT 推过 90%。
+#### P0-B：MoE 动态原子 Tile-Queue 调度（冲刺 Gemma-4 TTFT ≥ 90%）
+- 针对 ShareGPT 偏斜路由（35–124 活跃专家、热点达 64 blocks），以单 OMP 区 + 持久原子 `(expert_id, mb_tile, nb_chunk)` 队列替代静态分桶，同线程连续领块复用私有 L1d/L2 `B_tmp`（零全局扩容、零 L3 污染），并补回 `accum_mxfp4_w4a8_C_tile`；在 `uniform + zipf(a=2.0)` 门禁下提速 15%–20% 即可达标。
 
-#### P0-C：前置算子激活量化融合 + 消除 `Workspace` `Aq` L2 Snoop（冲刺 Qwen3.8 TTFT ≥ 90%）
-- **根因诊断**：在 `int4_scaled_mm_cpu` 大 `M` Prefill 中，Stage 1 `parallel_2d(MB, NB, 1, 2)` 有 **20 个核**并发读取 `cpu::Workspace` 中的同一批量化激活 `Aq_data` 行（留在 20 个私有 2 MiB L2 中呈 `Shared` 态）；紧接下一次 GEMM Stage 0 覆写同一 `Workspace` 偏移时触发 **20-way L2 `S → M` snoop invalidation 风暴**，导致 `quant` 耗时从独立运行的 `0.13 ms` 暴涨至 `1.2–1.55 ms`（256 次调用累计损耗 `~200+ ms`；`mxfp4` / `int8` 同构存在）。
-- **技术方案**：
-  1. **算子融合消除独立量化读/写**：新增融合 `shm_allreduce + rmsnorm + quant_uint8_asym_grouped`、`gemma_fused_add_rmsnorm + quant` 及 `silu_and_mul + quant`，直接产出 `(Aq, As, Azp)` 走无量化入口；
-  2. **大 `M` `Aq` 地址解耦**：对未融合入口，在大激活体积且多核 `N` 切分共享 `Aq` 时做双缓冲/槽位轮转（严格门控 `aq_bytes` 与 `N` 维共享度，确保小 `M` / 小 `N` 零回归），预计合计节省 **`120–180 ms`**，将 Qwen3.8 TTFT 推过 90% 线。
+#### P0-C：W4A8 前置量化融合 + 消除 `Aq` L2 Snoop（冲刺 Qwen3.8 TTFT ≥ 90%，兼顾 Gemma-4）
+- 融合 `shm_allreduce + (gemma_)rmsnorm + quant`、`(gemma_)fused_add_rmsnorm + quant`、`silu/gelu_and_mul + quant` 直出 `(Aq, As, Azp)`；对未融合大 `M` 入口做 `Aq` 双缓冲轮转，消除 20-way L2 `S→M` snoop 风暴（预计省 `120–180 ms`）。
 
-#### P0-D：Decode Small Ops 与 NUMA 局部性打磨（继续压降 Qwen3.8 TPOT）
-- 落地 `parallel_for_small_op`（小张量串行执行省去 OpenMP fork/join barrier）与 `causal_conv1d_update_cpu` 状态更新融合；
-- 核查并加固 `shm` / 权重打包缓冲区的 NUMA first-touch 与 2 MiB hugepage 对齐。
+#### P1-A：对齐 CUDA 路径的小算子融合与小 Batch 并行度治理（双模型 TTFT/TPOT 余量补强）
+- **Qwen3.8**：① Full-Attn `fused_qk_gemma_rmsnorm_rope_gate_cpu`（`(T, H)` 2D 并行）；② GDN Decode 融合 `qkvz/ba unpack + causal_conv1d_update`（合并 `conv.cpp` 两次 `parallel_for`）；③ GDN Prefill 放宽 `conv.cpp` / `fused_rmsnorm_gated_cpu` row-stride 以启用零拷贝视图。
+- **Gemma-4**：① FFN 入口同源 `residual` 三路 RMSNorm 合一 + 小 M Fused Router（`norm + gemm + topk`）；② `gemma_qkv_rmsnorm + RoPE` 融合（消除 KV-shared `zeros_like`）；③ Post-FFN 双分支合并 AllReduce。
+- **通用治理**：补齐 `norm` / `gemma4` / `activation` 小张量 `grain_size`（`parallel_for_small_op`）与 `(token, head)` 并行，加固 `shm` / 权重缓冲 NUMA first-touch 与 2 MiB hugepage 对齐。
 
-#### P1：Pending 模型补齐（Granite / Nemotron / Ministral）
-- 待 Granite 4.2 实测以及 Nemotron（Hybrid Mamba2 + MoE）、Ministral-3 合入上游后，按 ShareGPT 统一口径补齐 KPI 状态、Profiling 拆解与新增算子优化。
+#### P1-B：Pending 模型跟进（Granite / Nemotron / Ministral）
+- 待上游就绪后，按 ShareGPT 统一口径补齐 KPI 基线与 Hotspot 拆解。
 
 ---
 
