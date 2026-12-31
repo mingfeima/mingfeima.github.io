@@ -8,9 +8,9 @@
 
 | 模型 (INT4) | 优先级 | 达成目标 | 架构特征 | 典型 Xeon TP | JIRA | 当前状态 |
 |---|---:|---:|---|---:|---|---|
-| **Qwen3.8-27B** | **P0** | **≥ 90%** | 64L Dense + Hybrid GDN（48 GDN + 16 Full Attn） | TP=2 | `SGLANGT-1948` | 已实测 & 有 Prefill/Decode Profiling，**未达标** |
-| **gemma-4-26B-A4B** | **P0** | **≥ 90%** | 30L MoE (`E=128, topk=8`) + Dense MLP + 25 SWA / 5 Global Attn | TP=2 | `SGLANGT-1949` | 已实测 & 有 Prefill/Decode Profiling，**未达标** |
-| **Qwen3.6-35B-A3B** | **P1** | **≥ 80%** | 40L MoE (`E=256, topk=8`) + Shared Expert + Hybrid GDN（30 GDN + 10 Full Attn） | TP=1 / TP=2 | `SGLANGT-1951` | 已实测 & 有 Prefill Profiling；**TPOT 已达标**，TTFT 差 3.6pp |
+| **Qwen3.8-27B** | **P0** | **≥ 90%** | 64L Dense + Hybrid GDN（48 GDN + 16 Full Attn） | TP=2 | `SGLANGT-1948` | 第一轮 PR 已合入 `main`；预计 TTFT **~84%**、TPOT **~65%**（待标准 KPI 机复测 & 第二轮冲刺） |
+| **gemma-4-26B-A4B** | **P0** | **≥ 90%** | 30L MoE (`E=128, topk=8`) + Dense MLP + 25 SWA / 5 Global Attn | TP=2 | `SGLANGT-1949` | 第一轮 PR 已合入 `main`（`#63440` 修复 MoE 回归）；预计 TPOT **~89.5%**、TTFT **~83%–85%** |
+| **Qwen3.6-35B-A3B** | **P1** | **≥ 80%** | 40L MoE (`E=256, topk=8`) + Shared Expert + Hybrid GDN（30 GDN + 10 Full Attn） | TP=1 / TP=2 | `SGLANGT-1951` | **TPOT 已达标 (97.92%)**；`#62804`/`#62121`/`#62929` 合入后预计 TTFT 已越过 80%，待标准机验收 |
 | **Granite** | 待定 | 待定 | Dense（Granite 4.2 系列） | 待定 | — | 刚合入上游，待补验证与 Profiling |
 | **Nemotron** | 待定 | 待定 | Hybrid Mamba2 + MoE + Attn | 待定 | — | 尚未合入上游，待补状态与 Profiling |
 | **Ministral** | 待定 | 待定 | Dense（Ministral-3 系列） | 待定 | — | 尚未合入上游，待补状态与 Profiling |
@@ -75,6 +75,53 @@
 3. **Gemma-4 Prefill 的通信 Gap 包含明显的 TP 计算不均等待**：
    - `fused_experts_cpu` 上 TP0 比 TP1 慢 **188.4 ms**（`1733.2` vs `1544.8 ms`），随后的 `shm_allreduce — MoE` 上 TP1 比 TP0 多等了 **195.5 ms**（`299.7` vs `104.1 ms`）。这部分通信 Gap 本质上是 TP0/TP1 负载不均或绑核/NUMA 抖动造成的 barrier 等待，优先解决算子本身即可同步释放通信时间。
 
+### 2.4 第一轮优化合入后端到端实测结果（`base` / `#57155` / `main`）
+
+在第一轮核心算子 PR 全部合入上游 `main`（`7befe72e72`，包含 [`#62121`](https://github.com/sgl-project/sglang/pull/62121) INT4 Dense GEMM、[`#62759`](https://github.com/sgl-project/sglang/pull/62759) GeLU/Extend/Decode Attn、[`#62804`](https://github.com/sgl-project/sglang/pull/62804) `intel_amx` GDN/KDA、[`#62929`](https://github.com/sgl-project/sglang/pull/62929) `shm_allreduce`、[`#63118`](https://github.com/sgl-project/sglang/pull/63118) `weight_packed_linear` 以及 [`#63440`](https://github.com/sgl-project/sglang/pull/63440) 回退 `#62369` MoE 回归）后，使用 [`sgl-cpu-tests/models/`](https://github.com/mingfeima/sgl-cpu-tests) 在 **ShareGPT 真实语料**下对两个 P0 模型做统一 **2×3 端到端对比**。
+
+- **评测配置**：Xeon 6（`AvenueCity` ES，2×120C，`TP=2` 绑核 `40-79|80-119`，`libtcmalloc` + `libiomp5`，`governor=performance`，`--attention-backend intel_amx --disable-radix-cache --disable-overlap-schedule`，`ENABLE_TORCH_COMPILE=0` Eager 模式直接隔离内核收益）；Serving `BS=3, IN=2048, OUT=2048, num_prompts=3, warmup=3` + 单请求精确 `1×2048` Prefill 探针（`iters 1..3` 均值）。
+- **对比版本**：
+  1. **`base` (`dec4c790ce`)**：`#57155` 合入前基线（INT4 weight-only dequant→BF16 + Triton/PyTorch GDN）
+  2. **`#57155` (`326c44467e`)**：首版 INT4 W4A8 (`K-block=512`) Dense / MoE GEMM
+  3. **`main` (`7befe72e72`)**：第一轮 26'Q4 INT4 KPI 优化全部合入版
+
+#### (1) `Qwen3.8-27B` (`INCModel4/Qwen3.8-27B-W4A16-AutoRound`, TP=2)
+
+| 指标 | `base` (`dec4c790ce`) | `#57155` (`326c44467e`) | **`main` (`7befe72e72`)** | vs `base` | vs `#57155` |
+|---|---:|---:|---:|---:|---:|
+| **2048 Prefill 探针 (ms)** ↓ | 4072.9 | 2602.0 | **2618.7** *(注)* | **1.56×** | 0.99× *(持平)* |
+| **2048 Prefill 吞吐 (tok/s)** ↑ | 502.8 | 787.1 | **782.1** | **1.56×** | 0.99× *(持平)* |
+| **Serving Mean TTFT (ms)** ↓ | 9310.3 | 5866.1 | **5784.2** | **1.61×** | **1.01×** |
+| **Serving Median TTFT (ms)** ↓ | 11887.9 | 7485.3 | **7368.8** | **1.61×** | **1.02×** |
+| **Serving Mean TPOT (ms)** ↓ | 108.95 | 105.75 | **100.29** | **1.09×** | **1.05×** |
+| **Output Throughput (tok/s)** ↑ | 26.44 | 27.63 | **29.11** | **1.10×** | **1.05×** |
+| **Total Throughput (tok/s)** ↑ | 52.88 | 55.26 | **58.21** | **1.10×** | **1.05×** |
+
+> *注：该 `AvenueCity` 早期工程样片在 AMX 负载下常态频率落于 `~1.15 GHz`（偶发 boost 至 `~1.54–1.75 GHz` 时，同一代码曾测得 `2048 Prefill = 2012.5 ms`、`Mean TTFT = 4614.6 ms`）；上表三列均在稳态 `~1.15 GHz` 下测得（当前 `main` Prefill CPU Torch Profiler 拆解：`int4_scaled_mm_cpu` 256 次占 `1991.5 ms / 70.7%`，`chunk_gated_delta_rule_cpu` 48 次 `225.2 ms / 8.0%`，`shm_allreduce` 129 次 `156.7 ms / 5.6%`，其余算子合计 `~340 ms`）。开启 CPU Graph（`ENABLE_TORCH_COMPILE=1`）后，`main` 的 Decode Mean TPOT 可由 `100.29 ms` 进一步降至 **`75.6 ms`**。*
+
+#### (2) `gemma-4-26B-A4B` (`INCModel4/gemma-4-26B-A4B-it-W4A16-AutoRound`, TP=2)
+
+| 指标 | `base` (`dec4c790ce`) | `#57155` (`326c44467e`) | **`main` (`7befe72e72`)** | vs `base` | vs `#57155` |
+|---|---:|---:|---:|---:|---:|
+| **2048 Prefill 探针 (ms)** ↓ | 1884.0 | 734.5 | **639.5** | **2.95×** | **1.15×** |
+| **2048 Prefill 吞吐 (tok/s)** ↑ | 1087.1 | 2788.1 | **3202.3** | **2.95×** | **1.15×** |
+| **Serving Mean TTFT (ms)** ↓ | 4314.8 | 1664.7 | **1488.6** | **2.90×** | **1.12×** |
+| **Serving Median TTFT (ms)** ↓ | 5476.5 | 2068.9 | **1863.1** | **2.94×** | **1.11×** |
+| **Serving Mean TPOT (ms)** ↓ | 62.56 | 56.69 | **50.46** | **1.24×** | **1.12×** |
+| **Output Throughput (tok/s)** ↑ | 46.39 | 52.17 | **58.60** | **1.26×** | **1.12×** |
+| **Total Throughput (tok/s)** ↑ | 92.79 | 104.35 | **117.21** | **1.26×** | **1.12×** |
+
+#### (3) 对照 26'Q4 Projection（≥ 90%）达成率评估
+
+以 2.1/2.2 节标准 KPI 机器上的 `#57155` 实测 `% Proj` 为锚点，结合端到端加速比与分算子收益核验：
+
+| 模型 | 指标 | `#57155` 起点 | 达 **90%** 所需加速 (vs `#57155`) | 当前 `main` 加速比 | **预计 `% Projection`** | 缺口诊断 |
+|---|---|---:|---:|---:|---:|---|
+| **`gemma-4-26B-A4B`** | **TPOT** | 79.69% (`64.46 ms`) | `1.129×` (`≤ 57.08 ms`) | **`1.124×`** | **~89.5%** | Eager 基本压线；但开启 `torch.compile` Graph 存在退化（`246.5 ms`），需先止血 |
+| | **TTFT** | 74.39% (`3941.5 ms`) | `1.210×` (`≤ 3257.9 ms`) | **`1.118×–1.149×`** | **~83.2%–85.4%** | 差 ~5–7 pp：`#62369` 回退后 `fused_experts_cpu` 仍停留在 `#57155` 水平 |
+| **`Qwen3.8-27B`** | **TTFT** | 70.93% (`3369.9 ms`) | `1.269×` (`≤ 2655.8 ms`) | **分算子核验 `~1.19×`** | **~84.1%** | 差 ~6 pp（约 `100–150 ms`）：`int4_scaled_mm_cpu` 占 70.7%，Stage 0 量化受 20-way L2 snoop 拖累 |
+| | **TPOT** | 60.78% (`62.08 ms`) | **`1.481×` (`≤ 41.92 ms`)** | **`1.054×–1.09×`** | **~64%–66%** | 差 ~25 pp（最大缺口）：Step 外框架开销 + Graph 间隙占 `~12 ms`，叠加 KPI 机 Decode GEMM 偏慢 |
+
 ---
 
 ## 3. 主要 Hotspot 算子及按模型的 Shape（含 TP 切分）
@@ -126,35 +173,51 @@
 
 ## 4. 下一步计划
 
-按 P0 KPI 达标收益与投入产出比排优先级：
+### 4.1 第一轮优化收口状态
 
-### P0-1：INT4 Dense GEMM（`int4_scaled_mm_cpu`）双路径深度优化
-- **覆盖收益**：Qwen3.8-27B Prefill (`+371.9 ms`) & Decode (`+8.58 ms`)、Gemma-4 Prefill (`+542.1 ms`) & Decode (`+1.42 ms`)、Qwen3.6 Prefill (`+22.8 ms`)。
-- **Prefill 路径（`M > 4`, AMX-INT8 BRGEMM）**：
-  - 精确剖析 `gemm_int4.cpp` 内 `unpack_int4_to_int8`、分组 `uint8` 激活量化、`kInt4W4A8KBlock` 分块与 `parallel_2d` 线程切分的时间占比。
-  - 优化 `N`/`K` 非 128 对齐（如 `K=1056`）与大 `N`（`17408×5120`）场景的解包指令流、L2 B-panel 复用与写回带宽，拉近与理论 AMX-INT8 算力/带宽上限的差距。
-- **Decode 路径（`M = 1..4`, AVX-512 VNNI `small_m`）**：
-  - 针对 `M=3`（Qwen3.8 Decode 核心 batch）剖析 `tinygemm_kernel_int4_w4a8_small_m` 的内存带宽利用率与指令发射瓶颈（`unpack` / `mulhrs` / `dpbusd` 比例、prefetch 距离、`N` 维切分粒度与尾块处理），目标将 Qwen3.8 Decode Dense GEMM 从 `33.6 ms` 压向 `25 ms` Projection 线。
+- [x] **P0-1 INT4 Dense GEMM**：[`#62121`](https://github.com/sgl-project/sglang/pull/62121) 已合入（Prefill `parallel_2d(1,2)` + `C` tile 融合，Decode 2N VNNI 微内核）。
+- [x] **P0-3 GDN / KDA & `intel_amx` Linear Attention**：[`#62804`](https://github.com/sgl-project/sglang/pull/62804) + [`#63172`](https://github.com/sgl-project/sglang/pull/63172) 已合入（GDN Prefill 最高 2.0×、融合 gating、Decode/Verify 全面加速）。
+- [x] **P0-4 Gemma-4 & Skinny/Router GEMM 快赢项**：[`#62759`](https://github.com/sgl-project/sglang/pull/62759)（`gelu_tanh_and_mul` 3.7×、`extend_attention` 3.1×、`decode_attention` 1.36×–1.60×）+ [`#63118`](https://github.com/sgl-project/sglang/pull/63118)（`weight_packed_linear` 任意 OC Split-K & `linear_bf16_fp32_cpu`）已合入。
+- [x] **P1 `shm_allreduce` 优化**：[`#62929`](https://github.com/sgl-project/sglang/pull/62929) 已合入（单 OMP 区 per-thread 同步 + AVX-512 BF16，20 MiB Prefill 2.27×、Decode 1.47×–1.54×）。
+- [~] **P0-2 INT4 MoE Prefill**：[`#62369`](https://github.com/sgl-project/sglang/pull/62369) 因真实偏斜路由下静态 LPT 分桶与 `parallel_2d` 错配及 Stage 2 预解包 L3 污染导致 Gemma-4 E2E 退化，已由 [`#63440`](https://github.com/sgl-project/sglang/pull/63440) 回退，转入第二轮重设计。
 
-### P0-2：INT4 MoE（`fused_experts_cpu`）Prefill 专项优化（Gemma-4）
-- **覆盖收益**：Gemma-4 Prefill 第一大 Gap（`+803.3 ms`）及随之消除的 TP0/TP1 不均衡通信等待（`~150 ms`）。
-- **重点排查与优化**：
-  - 定位 `gemma-4-26B-A4B` TP=2（`E=128, topk=8, N=352, K=2816, gelu`）慢于 Projection 2× 而 Qwen3.6 快于 Projection 的根因：核查 `N=352`（`NB=11`）在 `parallel_2d` / `loop_2d` 下的负载切分、`gelu` 融合激活开销、per-expert 真实 `m_size` 分布下 AMX vs small-M 切换阈值（`M > 8`）与重复解包开销。
-  - 排查 TP0 vs TP1 高达 `188 ms` 耗时差异的来源（NUMA 内存绑定、OpenMP 线程亲和性或跨 Socket 干扰）。
+---
 
-### P0-3：GDN Prefill & Decode 内核优化
-- **覆盖收益**：Qwen3.8-27B Prefill (`+90.0 ms`) & Decode (`+2.81 ms`)、Qwen3.6-35B-A3B Prefill (`+33.8 ms`，优化后即可将 Qwen3.6 TTFT 推过 ≥ 80% 达标线)。
-- **重点方向**：优化 `chunk_gated_delta_rule_cpu` 在 `Hv=24/16, D=128, T=2048` 下的 AMX/向量化并行度与中间态访存，以及 `bs=3` Decode recurrent update 的线程调度与内存带宽效率。
+### 4.2 第二轮冲刺计划（目标：双 P0 模型全面跨过 ≥ 90% Projection）
 
-### P0-4：Gemma-4 高性价比快赢项（Low-Hanging Fruit）
-- **`decode_attention_cpu — SWA`**（Decode **`+3.10 ms`**，Gemma-4 TPOT 达 90% 的决定性单点）：针对 `head_dim=256` + `sliding_window=1024` 排查向量化/分块与 KV cache 访存效率。
-- **`gelu_tanh_and_mul_cpu`**（Prefill **`+55.6 ms`**，慢 22×）：排查是否落入未向量化或多线程开销过大的路径，补齐 AVX-512 向量化与合理线程切分。
-- **`extend_attention_cpu — Global`**（Prefill **`+96.0 ms`**）：针对 `global_head_dim=512, num_kv_heads=1` 排查 GQA 8:1 与大 `head_dim` 下的分块与计算效率。
-- **`weight_packed_linear` Router GEMM**（Decode **`+0.73 ms`**，慢 9×）：针对极小 `N=128, K=2816, M=1..4` 消除多余的线程同步或低效切分。
+按缺口大小与投入产出比排序：
 
-### P1：Communication、Runtime Overhead 与 Pending 模型跟进
-- **通信与框架开销**：在消除 TP 算子耗时不均后，进一步评估 `shm_allreduce` / `shm_allreduce_gemma_norm_cpu`（Qwen3.8 Prefill `+98 ms`、Gemma-4 Decode `+1.9 ms`）以及 Qwen3.8 Decode 的 `Compiled-region gaps` (`+2.27 ms`) 与 `Small ops` (`+1.82 ms`)。
-- **Pending 模型补齐**：待 Granite 实测以及 Nemotron / Ministral 合入上游后，按同一口径补齐 KPI 状态、Profiling 拆解与新增 Hotspot 算子（如 Mamba2）。
+#### Step 0：标准 KPI 评测机基线复测校准
+- 在官方 KPI 机器（无 `AvenueCity` ES `~1.15 GHz` AMX 限频波动）上对 `main` (`7befe72e72`) 重跑 `Qwen3.8-27B`、`gemma-4-26B-A4B`、`Qwen3.6-35B-A3B`：
+  - 确认 `Qwen3.6-35B-A3B` TTFT 是否已跨过 **≥ 80%** 达标线；
+  - 核查官方机上 `Qwen3.8-27B` Decode Dense GEMM（`33.60 ms` vs 单节点实测 Cold-DRAM `23.84 ms`）是否存在跨 NUMA 权重页分布或绑核差异。
+
+#### P0-A：CPU Graph Runner 止血与 Decode 框架去开销（Gemma-4 保 TPOT 90% + Qwen3.8 TPOT 头号抓手）
+- **详细方案**：见 [`09-cpu-graph-runner.md`](./09-cpu-graph-runner.md)。
+- **Gemma-4 Graph 退化修复**：定位并消除 `--enable-torch-compile` 下 Gemma-4 Decode TPOT 从 `50.46 ms` 退化至 `246.45 ms` 的根因（Graph Break / Guard 检查 / Padding 带宽浪费）；**默认关闭无收益的 CPU Prefill Graph**。
+- **Qwen3.8 Decode 间隙压缩**：官方画像中 Serving TPOT `62.08 ms` 相对内部算子耗时存在 **`~8.9 ms` Step 外调度开销 + `3.00 ms` `Compiled-region gaps`**（占达标缺口的 ~60%）。落地：
+  1. 将 `cpu_graph_patch_boundary_classes` 移出每步 `execute()` 热路径，`intel_amx_backend` 预分配复用 `attn_logits`；
+  2. 推进单层 Regional Compilation（`bs=1` 静态 + `bs>=2` Dynamic 双图），中期演进至零编译的 **C++ Command Tape**。
+
+#### P0-B：INT4 / MXFP4 / FP8 MoE 动态 Tile-Queue 调度（冲刺 Gemma-4 TTFT ≥ 90%）
+- **根因约束**：真实 ShareGPT 预填充下 Gemma-4 每层仅激活 **35–124 / 128** 个专家，热点专家高达 **2048 tokens（64 blocks）**；静态分桶无法兼顾 `parallel_2d` 切分边界与跨核负载均衡，且全局预解包 `w2`（~121 MiB/rank/layer）会击穿共享 L3。
+- **技术方案**：
+  1. **单次 OpenMP 并行区 + 持久原子任务队列（Persistent Atomic Tile Queue）**：将活跃专家切分为细粒度 `(expert_id, mb_tile, nb_chunk)` 任务，各线程通过原子游标动态领块；当同一线程连续领到同一 `(expert_id, nb_chunk)` 的相邻 `mb_tile` 时直接复用线程私有 L1d/L2 `B_tmp` 已解包权重，**零全局 `B_tmp` 扩容、零 L3 污染、彻底消除 3.1× 尾线程不均与 TP0/TP1 AllReduce 等待**。
+  2. 同步补回 `#62369` 中已验证正向无害的 `accum_mxfp4_w4a8_C_tile` 尾声融合与 `moe_fp4.cpp` 栈缓冲清理。
+  3. 全量通过 `sgl-cpu-tests/bench_moe_gemm`（`uniform + zipf(a=2.0)` 双路由）门禁；仅需将 `fused_experts_cpu` 提速 **15%–20%** 即可将 Gemma-4 TTFT 推过 90%。
+
+#### P0-C：前置算子激活量化融合 + 消除 `Workspace` `Aq` L2 Snoop（冲刺 Qwen3.8 TTFT ≥ 90%）
+- **根因诊断**：在 `int4_scaled_mm_cpu` 大 `M` Prefill 中，Stage 1 `parallel_2d(MB, NB, 1, 2)` 有 **20 个核**并发读取 `cpu::Workspace` 中的同一批量化激活 `Aq_data` 行（留在 20 个私有 2 MiB L2 中呈 `Shared` 态）；紧接下一次 GEMM Stage 0 覆写同一 `Workspace` 偏移时触发 **20-way L2 `S → M` snoop invalidation 风暴**，导致 `quant` 耗时从独立运行的 `0.13 ms` 暴涨至 `1.2–1.55 ms`（256 次调用累计损耗 `~200+ ms`；`mxfp4` / `int8` 同构存在）。
+- **技术方案**：
+  1. **算子融合消除独立量化读/写**：新增融合 `shm_allreduce + rmsnorm + quant_uint8_asym_grouped`、`gemma_fused_add_rmsnorm + quant` 及 `silu_and_mul + quant`，直接产出 `(Aq, As, Azp)` 走无量化入口；
+  2. **大 `M` `Aq` 地址解耦**：对未融合入口，在大激活体积且多核 `N` 切分共享 `Aq` 时做双缓冲/槽位轮转（严格门控 `aq_bytes` 与 `N` 维共享度，确保小 `M` / 小 `N` 零回归），预计合计节省 **`120–180 ms`**，将 Qwen3.8 TTFT 推过 90% 线。
+
+#### P0-D：Decode Small Ops 与 NUMA 局部性打磨（继续压降 Qwen3.8 TPOT）
+- 落地 `parallel_for_small_op`（小张量串行执行省去 OpenMP fork/join barrier）与 `causal_conv1d_update_cpu` 状态更新融合；
+- 核查并加固 `shm` / 权重打包缓冲区的 NUMA first-touch 与 2 MiB hugepage 对齐。
+
+#### P1：Pending 模型补齐（Granite / Nemotron / Ministral）
+- 待 Granite 4.2 实测以及 Nemotron（Hybrid Mamba2 + MoE）、Ministral-3 合入上游后，按 ShareGPT 统一口径补齐 KPI 状态、Profiling 拆解与新增算子优化。
 
 ---
 
@@ -248,6 +311,13 @@
 - `gemma-4-26B-A4B` TP=2 (`fp8`, `zipf a=1`)：`16.263 → 12.336 ms`（**1.32×**）
 - `Qwen3.5-35B-A3B` TP=1 (`fp8`, `zipf a=1`)：`20.395 → 14.984 ms`（**1.36×**）
 - `DeepSeek-V3` TP=8 (`fp8`, `zipf a=1`)：`43.431 → 36.333 ms`（**1.20×**）
+
+#### (3) 端到端回归复盘与回退（PR [`#63440`](https://github.com/sgl-project/sglang/pull/63440)）
+
+在 `gemma-4-26B-A4B` TP=2 端到端 Prefill 验证中发现 `#62369` 反而造成 **`+103 ms` 净退化**（`fused_experts_cpu` 30L 从 `246.6 ms` 升至 `349.8 ms`）。经真实路由采集与 2×2 正交消融定位：
+1. **真实路由极度偏斜且活跃专家稀疏**：`M=2048, topk=8` 下每层仅激活 **35–124 / 128** 个专家（近似 `zipf(a=2.0)`），热点专家单层吃满 **2048 tokens（64 blocks）**；`moe_build_expert_ranges` 构造的静态 LPT 桶数与 `parallel_2d(num_ranges, NB=11)` 的二维切分边界错位，造成最高 **3.12×** 线程负载不均（单引 `+79 ms` Stage 1 / `+98 ms` E2E 退化）。
+2. **Stage 2 `w2` 预解包冲刷共享 L3**：单层单算子微基准中 L3 驻留掩盖了容量代价；但在 30 层冷权重交替 + TP=2 双 rank 共享 504 MiB Socket L3 时，每层每 rank 写/读 ~121 MiB `dqB_tmp` 引发严重 L3 颠簸（单引 `+10.5 ms` MoE / `+5.3 ms` E2E 退化）。
+3. **处置与基准升级**：已通过 [`sgl-project/sglang#63440`](https://github.com/sgl-project/sglang/pull/63440) 完整回退 `#62369`（Gemma-4 ShareGPT 2048 Prefill 恢复至 **`639.5 ms`**，较 `#57155` 净快 **1.15×**）；同时更新 `sgl-cpu-tests`（模型级默认采用 ShareGPT 真实语料，`bench_moe.py` 默认同时评测 `uniform + zipf(a=2.0)`），后续改由 **P0-B 动态原子 Tile 队列** 重做。
 
 ---
 
