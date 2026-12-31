@@ -201,10 +201,11 @@
 #### P0-C：W4A8 前置量化融合 + 消除 `Aq` L2 Snoop（冲刺 Qwen3.8 TTFT ≥ 90%，兼顾 Gemma-4）
 - 融合 `shm_allreduce + (gemma_)rmsnorm + quant`、`(gemma_)fused_add_rmsnorm + quant`、`silu/gelu_and_mul + quant` 直出 `(Aq, As, Azp)`；对未融合大 `M` 入口做 `Aq` 双缓冲轮转，消除 20-way L2 `S→M` snoop 风暴（预计省 `120–180 ms`）。
 
-#### P1-A：对齐 CUDA 路径的小算子融合与小 Batch 并行度治理（双模型 TTFT/TPOT 余量补强）
-- **Qwen3.8**：① Full-Attn `fused_qk_gemma_rmsnorm_rope_gate_cpu`（`(T, H)` 2D 并行）；② GDN Decode 融合 `qkvz/ba unpack + causal_conv1d_update`（合并 `conv.cpp` 两次 `parallel_for`）；③ GDN Prefill 放宽 `conv.cpp` / `fused_rmsnorm_gated_cpu` row-stride 以启用零拷贝视图。
-- **Gemma-4**：① FFN 入口同源 `residual` 三路 RMSNorm 合一 + 小 M Fused Router（`norm + gemm + topk`）；② `gemma_qkv_rmsnorm + RoPE` 融合（消除 KV-shared `zeros_like`）；③ Post-FFN 双分支合并 AllReduce。
-- **通用治理**：补齐 `norm` / `gemma4` / `activation` 小张量 `grain_size`（`parallel_for_small_op`）与 `(token, head)` 并行，加固 `shm` / 权重缓冲 NUMA first-touch 与 2 MiB hugepage 对齐。
+#### P1-A：对齐 CUDA 路径的小算子融合与小 Batch 并行度治理（双模型 TTFT/TPOT 余量补强，不耦合 Quant）
+- **通用跨模型融合（最高 ROI）**：`shm_allreduce + residual_add + (gemma_)rmsnorm` 单 OMP 区融合（纯 BF16 输出，直接挂接 `layer_boundary/fusions/allreduce.py` 的 `forward_with_allreduce_fusion`，覆盖 Qwen3.8 128 次/步 + Gemma-4 60 次/步，省 1 次 40 核 barrier 与 L3/DRAM 往返）。
+- **Qwen3.8 / Qwen3.5（Hybrid GDN）**：① GDN Decode 融合 `qkvz/ba unpack + causal_conv1d_update`（对齐 CUDA `use_fused_proj_conv`，并合并 `conv.cpp` 内部两次 `parallel_for`，48 层 144→48 次启动）；② GDN Prefill 放宽 `causal_conv1d_fwd_cpu` / `fused_rmsnorm_gated_cpu` row-stride，复用 CUDA/HIP `qwen3_5_gdn_prefill_projection_views` 零拷贝视图；③ Full-Attn `fused_qk_gemma_rmsnorm_rope_gate_cpu`（对齐 `qwen3_5.py` 已有入口，`(T, H)` 2D 并行，参考 `norm.cpp` `fused_qk_norm_rope_cpu`）。
+- **Gemma-4（MoE + Dense MLP）**：① Post-FFN Dense MLP + MoE 双分支合并单次 batched `shm_allreduce`（30 层少 30 次跨 rank 同步）；② FFN 入口同源 `residual` 三路 RMSNorm 合一（对齐 `rmsnorm_fanout`，1 次读+求 `rsqrt` 写 3 路，30 层省 60 次启动）；③ `gemma_qkv_rmsnorm + RoPE` 融合（消除 KV-shared 层 `zeros_like` 哑分配）；④ Decode 小 M Fused Router（`Gemma4Router.norm + proj + gemma4_fused_routing` 单 kernel）。
+- **通用并行度与 NUMA 治理**：补齐 `norm` / `gemma4` / `activation` 小张量 `parallel_for(n, threshold, f)` 串行阈值与 `(token, head)` 并行，加固 `shm` / 权重缓冲 NUMA first-touch 与 2 MiB hugepage 对齐。
 
 #### P1-B：Pending 模型跟进（Granite / Nemotron / Ministral）
 - 待上游就绪后，按 ShareGPT 统一口径补齐 KPI 基线与 Hotspot 拆解。
